@@ -1,0 +1,38 @@
+[package]
+name = "lightbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Native terminal pane for reviewing images, GIFs, audio and video produced by coding agents"
+license = "MIT"
+repository = "https://github.com/OAISP/lightbox"
+readme = "README.md"
+keywords = ["terminal", "tui", "sixel", "coding-agent", "media"]
+categories = ["command-line-utilities", "multimedia"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+glob = "0.3"
+icy_sixel = "0.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "adpcm"] }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
+# Linux plays through pw-play/paplay/aplay instead, so static musl builds need no ALSA headers.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

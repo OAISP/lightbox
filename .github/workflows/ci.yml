@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The release workflow runs these same jobs before it publishes anything.
+  workflow_call:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+      # Exercises the binary without a terminal: parsing, queueing and hooks.
+      - name: smoke
+        shell: bash
+        env:
+          LIGHTBOX_HOME: ${{ runner.temp }}/lightbox
+          LIGHTBOX_AUTOSPLIT: "0"
+        run: |
+          set -euo pipefail
+          cargo build --locked
+          lb="$PWD/target/debug/lightbox"
+          "$lb" --version
+          "$lb" setup | grep -q "hook claude"
+
+          cd "$RUNNER_TEMP"
+          printf 'GIF89a' > shot.gif
+          printf '```review\nimage: shot.gif\n  a note\n```\n' > reply.md
+          "$lb" parse --print reply.md | grep -q '"note": "a note"'
+          "$lb" parse reply.md | grep -q "queued 1 item"
+
+          # A missing file must fail rather than queue a broken item.
+          if "$lb" show missing.png 2> /dev/null; then
+            echo "missing file was accepted"; exit 1
+          fi
+
+          # Hooks must never fail the agent's turn, even on bad input.
+          echo 'not json' | "$lb" hook claude 2> /dev/null
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh && sh -n install.sh

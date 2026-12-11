@@ -1,0 +1,397 @@
+//! Video: poster + filmstrip for scrubbing, low-rate playback decoded by ffmpeg.
+
+use std::io::Read;
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use crossterm::event::KeyCode;
+use image::{DynamicImage, RgbImage};
+use ratatui::Frame;
+use ratatui::buffer::CellDiffOption;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Stylize};
+use ratatui::widgets::Paragraph;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::StatefulProtocol;
+use serde_json::Value;
+
+use super::audio::{Pcm, Player, decode_ffmpeg, progress_line};
+use super::{ACCENT, ItemView, Keys, draw_image, draw_image_no_upscale, fmt_bytes};
+use crate::item::fmt_time;
+use crate::launch::which;
+
+const STRIP: usize = 8;
+const FPS: u32 = 12;
+/// Widest frame sent to the terminal; above this, Sixel output per frame gets heavy enough to flicker.
+const FRAME_PX: u32 = 640;
+
+pub struct Meta {
+    duration: f64,
+    width: u32,
+    height: u32,
+    codec: String,
+    has_audio: bool,
+}
+
+pub struct Loaded {
+    meta: Meta,
+    poster: DynamicImage,
+    strip: Vec<(f64, DynamicImage)>,
+    audio: Option<Pcm>,
+}
+
+pub fn load(path: &Path, at: f64) -> Result<Loaded> {
+    if which("ffmpeg").is_none() || which("ffprobe").is_none() {
+        bail!("video needs ffmpeg and ffprobe on PATH — press o to open it externally");
+    }
+    let meta = probe(path)?;
+    let strip = (0..STRIP)
+        .filter_map(|i| {
+            let t = meta.duration * (i as f64 + 0.5) / STRIP as f64;
+            Some((t, frame_at(path, t, 320).ok()?))
+        })
+        .collect();
+    let poster = frame_at(path, at.min(meta.duration), FRAME_PX)?;
+    let audio = if meta.has_audio { decode_ffmpeg(path).ok() } else { None };
+    Ok(Loaded { meta, poster, strip, audio })
+}
+
+fn probe(path: &Path) -> Result<Meta> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()?;
+    let v: Value = serde_json::from_slice(&out.stdout).context("ffprobe output")?;
+    let streams = v["streams"].as_array().context("no streams")?;
+    let video = streams.iter().find(|s| s["codec_type"] == "video").context("no video stream")?;
+    Ok(Meta {
+        duration: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0),
+        width: video["width"].as_u64().unwrap_or(0) as u32,
+        height: video["height"].as_u64().unwrap_or(0) as u32,
+        codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
+        has_audio: streams.iter().any(|s| s["codec_type"] == "audio"),
+    })
+}
+
+fn frame_at(path: &Path, t: f64, max_w: u32) -> Result<DynamicImage> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-ss", &format!("{t:.3}"), "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", &format!("scale='min({max_w},iw)':-2"), "-f", "image2pipe", "-c:v", "png", "-"])
+        .stdin(Stdio::null())
+        .output()?;
+    if out.stdout.is_empty() {
+        bail!("no frame at {t:.2}s");
+    }
+    Ok(image::load_from_memory(&out.stdout)?)
+}
+
+/// A playback frame, already encoded on the reader thread when the terminal speaks Sixel.
+enum Shown {
+    Image(StatefulProtocol),
+    Sixel { data: String, cols: u16, rows: u16 },
+}
+
+enum Decoded {
+    Rgb(RgbImage),
+    Sixel(String),
+}
+
+/// Fewer colours and light dithering cut a frame's Sixel size by roughly half at little visible cost.
+fn encode_sixel(img: &RgbImage) -> Option<String> {
+    let rgba = DynamicImage::ImageRgb8(img.clone()).to_rgba8();
+    let opts = icy_sixel::EncodeOptions { max_colors: 96, diffusion: 0.25, ..Default::default() };
+    icy_sixel::sixel_encode(rgba.as_raw(), img.width() as usize, img.height() as usize, &opts).ok()
+}
+
+/// Puts pre-encoded Sixel in place without erasing the area first. ratatui-image erases before
+/// every image, which makes consecutive video frames flash; same-size frames fully cover each other.
+fn render_sixel(f: &mut Frame, area: Rect, data: &str, cols: u16, rows: u16) {
+    let x = area.x + area.width.saturating_sub(cols) / 2;
+    let y = area.y + area.height.saturating_sub(rows) / 2;
+    let target = Rect::new(x, y, cols, rows).intersection(area);
+    let buf = f.buffer_mut();
+    for (i, pos) in target.positions().enumerate() {
+        if let Some(cell) = buf.cell_mut(pos) {
+            if i == 0 {
+                cell.set_symbol(data).set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+            } else {
+                cell.set_diff_option(CellDiffOption::Skip);
+            }
+        }
+    }
+}
+
+struct Playback {
+    child: Child,
+    frames: Receiver<Decoded>,
+    started: Instant,
+    from: f64,
+}
+
+impl Playback {
+    fn start(path: &Path, from: f64, w: u32, h: u32, sixel: bool) -> Result<Self> {
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &format!("{from:.3}"), "-re", "-i"])
+            .arg(path)
+            .args(["-an", "-vf", &format!("fps={FPS},scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut stdout = child.stdout.take().context("ffmpeg stdout")?;
+        let (tx, rx) = sync_channel(4);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; (w * h * 3) as usize];
+            while stdout.read_exact(&mut buf).is_ok() {
+                let Some(img) = RgbImage::from_raw(w, h, buf.clone()) else { break };
+                let frame = match sixel.then(|| encode_sixel(&img)).flatten() {
+                    Some(data) => Decoded::Sixel(data),
+                    None => Decoded::Rgb(img),
+                };
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, frames: rx, started: Instant::now(), from })
+    }
+
+    fn position(&self) -> f64 {
+        self.from + self.started.elapsed().as_secs_f64()
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct VideoView {
+    path: PathBuf,
+    meta: Meta,
+    picker: Picker,
+    frame: Shown,
+    strip: Vec<(f64, StatefulProtocol)>,
+    pos: f64,
+    playback: Option<Playback>,
+    audio: Option<Player>,
+    frame_area: Rect,
+    error: Option<String>,
+    info: String,
+}
+
+impl VideoView {
+    pub fn new(path: PathBuf, l: Loaded, at: f64, picker: &Picker) -> Self {
+        let size = std::fs::metadata(&path).map(|m| fmt_bytes(m.len())).unwrap_or_default();
+        let m = &l.meta;
+        let info = format!(
+            "{}×{} · {} · {}{} · {size}",
+            m.width,
+            m.height,
+            fmt_time(m.duration),
+            m.codec,
+            if m.has_audio { " + audio" } else { "" }
+        );
+        Self {
+            path,
+            picker: picker.clone(),
+            frame: Shown::Image(picker.new_resize_protocol(l.poster)),
+            strip: l.strip.into_iter().map(|(t, img)| (t, picker.new_resize_protocol(img))).collect(),
+            pos: at.min(l.meta.duration),
+            meta: l.meta,
+            playback: None,
+            audio: l.audio.map(Player::new),
+            frame_area: Rect::default(),
+            error: None,
+            info,
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.playback.is_some()
+    }
+
+    /// Playback size in whole cells (so frames tile the same cells exactly) and the matching pixels.
+    fn decode_size(&self) -> (u16, u16, u32, u32) {
+        let font = self.picker.font_size();
+        let (fw, fh) = (font.width.max(1) as f64, font.height.max(1) as f64);
+        let cap = if self.picker.protocol_type() == ProtocolType::Halfblocks { 320 } else { FRAME_PX };
+        let aspect = self.meta.height.max(1) as f64 / self.meta.width.max(1) as f64;
+        let mut cols = (self.frame_area.width as f64).min(cap as f64 / fw).max(8.0);
+        let mut rows = (cols * fw * aspect / fh).round();
+        if rows > self.frame_area.height as f64 {
+            rows = (self.frame_area.height as f64).max(4.0);
+            cols = (rows * fh / aspect / fw).round();
+        }
+        let (cols, rows) = (cols as u16, rows as u16);
+        (cols, rows, cols as u32 * font.width as u32, rows as u32 * font.height as u32)
+    }
+
+    fn play(&mut self) {
+        if self.pos >= self.meta.duration - 0.1 {
+            self.pos = 0.0;
+        }
+        let (_, _, w, h) = self.decode_size();
+        let sixel = self.picker.protocol_type() == ProtocolType::Sixel;
+        match Playback::start(&self.path, self.pos, w, h, sixel) {
+            Ok(p) => self.playback = Some(p),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        if let Some(a) = &mut self.audio {
+            a.seek(self.pos);
+            a.play();
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(p) = self.playback.take() {
+            self.pos = p.position().min(self.meta.duration);
+        }
+        if let Some(a) = &mut self.audio {
+            a.pause();
+        }
+    }
+
+    fn seek(&mut self, t: f64) {
+        let was_playing = self.playing();
+        self.stop();
+        self.pos = t.clamp(0.0, self.meta.duration);
+        if was_playing {
+            self.play();
+        } else {
+            match frame_at(&self.path, self.pos, FRAME_PX) {
+                Ok(img) => self.frame = Shown::Image(self.picker.new_resize_protocol(img)),
+                Err(e) => self.error = Some(format!("{e:#}")),
+            }
+        }
+    }
+
+    fn strip_index(&self) -> usize {
+        ((self.pos / self.meta.duration.max(0.001)) * STRIP as f64).floor().clamp(0.0, (STRIP - 1) as f64) as usize
+    }
+}
+
+impl ItemView for VideoView {
+    fn render(&mut self, f: &mut Frame, area: Rect) {
+        let strip_h = (area.height / 6).clamp(3, 8);
+        let [main, strip, marker, bar] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(strip_h),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        self.frame_area = main;
+        match &mut self.frame {
+            Shown::Image(proto) => {
+                draw_image_no_upscale(f, main, proto);
+            }
+            Shown::Sixel { data, cols, rows } => render_sixel(f, main, data, *cols, *rows),
+        }
+
+        let cells = Layout::horizontal(vec![Constraint::Fill(1); self.strip.len().max(1)]).spacing(1).split(strip);
+        let current = self.strip_index();
+        for (i, ((_, proto), cell)) in self.strip.iter_mut().zip(cells.iter()).enumerate() {
+            draw_image(f, *cell, proto);
+            let tick = if i == current { "▲" } else { "·" };
+            let mark = Rect::new(cell.x, marker.y, cell.width, 1);
+            f.render_widget(
+                Paragraph::new(tick).centered().fg(if i == current { ACCENT } else { Color::DarkGray }),
+                mark,
+            );
+        }
+        let line = match &self.error {
+            Some(e) => ratatui::text::Line::from(format!(" ⚠ {e}")).fg(Color::Yellow),
+            None => progress_line(self.pos, self.meta.duration, self.playing(), bar.width),
+        };
+        f.render_widget(line, bar);
+    }
+
+    fn key(&mut self, key: KeyCode) -> bool {
+        let step = (self.meta.duration / 20.0).clamp(1.0, 10.0);
+        match key {
+            KeyCode::Char(' ') => {
+                if self.playing() {
+                    self.stop()
+                } else {
+                    self.play()
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => self.seek(self.pos + step),
+            KeyCode::Left | KeyCode::Char('h') => self.seek(self.pos - step),
+            KeyCode::Char(']') => {
+                let i = (self.strip_index() + 1).min(self.strip.len().saturating_sub(1));
+                self.seek(self.strip.get(i).map_or(self.pos, |s| s.0));
+            }
+            KeyCode::Char('[') => {
+                let i = self.strip_index().saturating_sub(1);
+                self.seek(self.strip.get(i).map_or(self.pos, |s| s.0));
+            }
+            KeyCode::Home | KeyCode::Char('0') => self.seek(0.0),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Redraws only on a new frame or a new second on the clock.
+    fn tick(&mut self) -> bool {
+        let Some(p) = &mut self.playback else { return false };
+        let second = self.pos as u64;
+        self.pos = p.position().min(self.meta.duration);
+        let mut changed = self.pos as u64 != second;
+        let mut latest = None;
+        loop {
+            match p.frames.try_recv() {
+                Ok(img) => latest = Some(img),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.stop();
+                    self.pos = self.meta.duration;
+                    return true;
+                }
+            }
+        }
+        if let Some(frame) = latest {
+            let (cols, rows, ..) = self.decode_size();
+            self.frame = match frame {
+                Decoded::Sixel(data) => Shown::Sixel { data, cols, rows },
+                Decoded::Rgb(img) => Shown::Image(self.picker.new_resize_protocol(DynamicImage::ImageRgb8(img))),
+            };
+            changed = true;
+        }
+        if let Some(a) = &mut self.audio {
+            a.tick();
+        }
+        changed
+    }
+
+    fn info(&self) -> String {
+        self.info.clone()
+    }
+
+    fn keys(&self) -> Keys {
+        vec![("space", "play/pause"), ("←→", "seek"), ("[ ]", "filmstrip")]
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn leave(&mut self) {
+        self.stop();
+    }
+}

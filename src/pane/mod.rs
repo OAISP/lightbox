@@ -1,0 +1,662 @@
+//! The review pane: tails the queue and shows one item at a time.
+
+mod audio;
+mod video;
+mod visual;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use base64::Engine;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+use ratatui::{DefaultTerminal, Frame};
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::{FilterType, Resize, StatefulImage};
+
+use crate::item::{Item, Kind};
+use crate::launch::open_external;
+use crate::queue;
+
+pub const ACCENT: Color = Color::Rgb(94, 200, 229);
+pub const DIM: Color = Color::Gray;
+const BACKLOG: usize = 50;
+const POLL_EVERY: Duration = Duration::from_millis(250);
+const FRAME: Duration = Duration::from_millis(33);
+
+pub type Keys = Vec<(&'static str, &'static str)>;
+
+pub trait ItemView {
+    fn render(&mut self, f: &mut Frame, area: Rect);
+    /// Returns true when the key was handled.
+    fn key(&mut self, _key: KeyCode) -> bool {
+        false
+    }
+    /// Advances animation or playback; returns true when a redraw is needed.
+    fn tick(&mut self) -> bool {
+        false
+    }
+    fn info(&self) -> String;
+    fn keys(&self) -> Keys;
+    /// The file `o` and `y` act on.
+    fn path(&self) -> &Path;
+    /// Terminal graphics need a full clear on layout changes or stale pixels linger.
+    fn has_graphics(&self) -> bool {
+        true
+    }
+    /// Called when the user moves to another item.
+    fn leave(&mut self) {}
+}
+
+enum Loaded {
+    Visual(visual::Decoded),
+    Audio(audio::Pcm),
+    Video(video::Loaded),
+}
+
+fn load(item: &Item) -> Result<Loaded> {
+    let first = item.paths.first().ok_or_else(|| anyhow!("no paths"))?;
+    Ok(match item.kind {
+        Kind::Image => Loaded::Visual(visual::Decoded::Frames(visual::decode_frames(first)?)),
+        Kind::Compare => {
+            Loaded::Visual(visual::Decoded::Pair(visual::open(&item.paths[0])?, visual::open(&item.paths[1])?))
+        }
+        Kind::Gallery => Loaded::Visual(visual::Decoded::Many(visual::decode_many(&item.paths))),
+        Kind::Audio => Loaded::Audio(audio::decode(first)?),
+        Kind::Video => Loaded::Video(video::load(first, item.at.unwrap_or(0.0))?),
+    })
+}
+
+fn build(item: &Item, loaded: Loaded, picker: &Picker) -> Box<dyn ItemView> {
+    let first = item.paths[0].clone();
+    match loaded {
+        Loaded::Visual(visual::Decoded::Frames(frames)) => Box::new(visual::ImageView::new(first, frames, picker)),
+        Loaded::Visual(visual::Decoded::Pair(a, b)) => {
+            Box::new(visual::CompareView::new([first, item.paths[1].clone()], a, b, picker))
+        }
+        Loaded::Visual(visual::Decoded::Many(images)) => {
+            Box::new(visual::GalleryView::new(images, item.paths.len(), picker))
+        }
+        Loaded::Audio(pcm) => Box::new(audio::AudioView::new(first, pcm, item.at)),
+        Loaded::Video(v) => Box::new(video::VideoView::new(first, v, item.at.unwrap_or(0.0), picker)),
+    }
+}
+
+enum Slot {
+    Empty,
+    Loading(Receiver<Result<Loaded>>),
+    Ready(Box<dyn ItemView>),
+    Failed(String),
+}
+
+struct App {
+    picker: Picker,
+    scope: queue::Scope,
+    help: bool,
+    reader: queue::Reader,
+    items: Vec<Item>,
+    sel: usize,
+    follow: bool,
+    unseen: usize,
+    slot: Slot,
+    flash: Option<(String, Instant)>,
+    needs_clear: bool,
+    /// Cursor while the list is open.
+    list: Option<usize>,
+}
+
+pub fn run(scope: queue::Scope) -> Result<()> {
+    let mut terminal = ratatui::init();
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    if let Some(p) = std::env::var("LIGHTBOX_PROTOCOL").ok().and_then(|p| parse_protocol(&p)) {
+        picker.set_protocol_type(p);
+    }
+    write_status(&picker, &scope);
+    queue::compact();
+    let (reader, mut items) = queue::Reader::open();
+    items.retain(|it| scope.includes(it));
+    items.drain(..items.len().saturating_sub(BACKLOG));
+    let mut app = App {
+        picker,
+        scope,
+        help: false,
+        reader,
+        sel: 0,
+        items,
+        follow: true,
+        unseen: 0,
+        slot: Slot::Empty,
+        flash: None,
+        needs_clear: false,
+        list: None,
+    };
+    if let Some(last) = app.items.len().checked_sub(1) {
+        app.select(app.set_range(last).start);
+    }
+    let result = app.run(&mut terminal);
+    queue::clear_heartbeat(&app.scope);
+    ratatui::restore();
+    result
+}
+
+/// Set by SIGTERM so a killed pane restores the screen and exits 0;
+/// terminals keep panes whose process dies abnormally.
+fn stop_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let flag = std::sync::Arc::default();
+    #[cfg(unix)]
+    {
+        use signal_hook::{consts, flag as sig};
+        let _ = sig::register(consts::SIGTERM, std::sync::Arc::clone(&flag));
+        // SIGHUP means the terminal is gone: nothing to restore, and crossterm busy-loops on a
+        // hung-up tty without returning to check the flag, so exit at once.
+        let always = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _ = sig::register_conditional_shutdown(consts::SIGHUP, 0, always);
+    }
+    flag
+}
+
+/// Records what detection found, for `lightbox status` and bug reports.
+fn write_status(picker: &Picker, scope: &queue::Scope) {
+    let font = picker.font_size();
+    let status = serde_json::json!({
+        "protocol": format!("{:?}", picker.protocol_type()).to_lowercase(),
+        "font_px": [font.width, font.height],
+        "tmux": picker.tmux_detected(),
+        "term": std::env::var("TERM").unwrap_or_default(),
+        "pid": std::process::id(),
+    });
+    let file = scope.file("json");
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(file, status.to_string());
+}
+
+fn parse_protocol(s: &str) -> Option<ProtocolType> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "halfblocks" | "blocks" => ProtocolType::Halfblocks,
+        "sixel" => ProtocolType::Sixel,
+        "kitty" => ProtocolType::Kitty,
+        "iterm2" | "iterm" => ProtocolType::Iterm2,
+        _ => return None,
+    })
+}
+
+impl App {
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let (mut last_poll, mut last_beat) = (Instant::now() - POLL_EVERY, Instant::now() - Duration::from_secs(1));
+        let mut dirty = true;
+        let stop = stop_flag();
+        loop {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            if last_beat.elapsed() >= Duration::from_secs(1) {
+                queue::touch_heartbeat(&self.scope);
+                last_beat = Instant::now();
+            }
+            if last_poll.elapsed() >= POLL_EVERY {
+                dirty |= self.ingest();
+                last_poll = Instant::now();
+            }
+            dirty |= self.poll_loading();
+            if let Slot::Ready(v) = &mut self.slot {
+                dirty |= v.tick();
+            }
+            if self.flash.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2)) {
+                self.flash = None;
+                dirty = true;
+            }
+            if dirty {
+                // Synchronized output: the terminal shows the frame only once it is complete,
+                // so image redraws don't flash. Terminals without mode 2026 ignore it.
+                crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate)?;
+                if std::mem::take(&mut self.needs_clear) {
+                    terminal.clear()?;
+                }
+                terminal.draw(|f| self.draw(f))?;
+                crossterm::execute!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate)?;
+                dirty = false;
+            }
+            if event::poll(FRAME)? {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => {
+                        if !self.on_key(k.code, k.modifiers) {
+                            return Ok(());
+                        }
+                        dirty = true;
+                    }
+                    Event::Resize(..) => {
+                        self.needs_clear = true;
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn ingest(&mut self) -> bool {
+        let mut new = self.reader.poll();
+        new.retain(|it| self.scope.includes(it));
+        if new.is_empty() {
+            return false;
+        }
+        let added = new.len();
+        self.items.extend(new);
+        let overflow = self.items.len().saturating_sub(BACKLOG * 4);
+        self.items.drain(..overflow);
+        self.sel = self.sel.saturating_sub(overflow);
+        self.list = self.list.map(|c| c.saturating_sub(overflow));
+        if self.follow || matches!(self.slot, Slot::Empty) {
+            // Open a new set at its first item so the user steps forward through it.
+            let last = self.items.len() - 1;
+            self.select(self.set_range(last).start);
+        } else {
+            self.unseen += added;
+        }
+        true
+    }
+
+    fn select(&mut self, i: usize) {
+        if let Slot::Ready(v) = &mut self.slot {
+            v.leave();
+        }
+        self.needs_clear = true;
+        let Some(item) = self.items.get(i).cloned() else {
+            self.slot = Slot::Empty;
+            return;
+        };
+        self.sel = i;
+        if self.set_range(i).end == self.items.len() {
+            self.unseen = 0;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(&item));
+        });
+        self.slot = Slot::Loading(rx);
+    }
+
+    fn poll_loading(&mut self) -> bool {
+        let Slot::Loading(rx) = &self.slot else { return false };
+        let loaded = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(anyhow!("loader crashed")),
+        };
+        self.slot = match loaded {
+            Ok(l) => Slot::Ready(build(&self.items[self.sel], l, &self.picker)),
+            Err(e) => Slot::Failed(format!("{e:#}")),
+        };
+        self.needs_clear = true;
+        true
+    }
+
+    /// Indices of the items queued together with item `i`.
+    fn set_range(&self, i: usize) -> std::ops::Range<usize> {
+        let batch = self.items[i].batch;
+        if batch == 0 {
+            return i..i + 1;
+        }
+        let start = self.items[..i].iter().rposition(|it| it.batch != batch).map_or(0, |p| p + 1);
+        let end = self.items[i..].iter().position(|it| it.batch != batch).map_or(self.items.len(), |p| i + p);
+        start..end
+    }
+
+    /// Returns false to quit.
+    fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        if std::mem::take(&mut self.help) {
+            self.needs_clear = true;
+            return code != KeyCode::Char('q');
+        }
+        if let Some(cursor) = self.list {
+            return self.list_key(code, cursor);
+        }
+        if let Slot::Ready(v) = &mut self.slot
+            && v.key(code)
+        {
+            self.needs_clear |= v.has_graphics();
+            return true;
+        }
+        let last = self.items.len().saturating_sub(1);
+        match code {
+            KeyCode::Char('q') => return false,
+            KeyCode::Char('?') => {
+                self.help = true;
+                self.needs_clear = true;
+            }
+            KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Char('n') | KeyCode::PageDown | KeyCode::Char('J') => self.goto((self.sel + 1).min(last)),
+            KeyCode::Char('p') | KeyCode::PageUp | KeyCode::Char('K') => self.goto(self.sel.saturating_sub(1)),
+            KeyCode::Char('g') => self.goto(0),
+            KeyCode::Char('G') | KeyCode::End if !self.items.is_empty() => {
+                self.follow = true;
+                self.goto(self.set_range(last).start);
+            }
+            KeyCode::Tab | KeyCode::Char('L') if !self.items.is_empty() => {
+                self.list = Some(self.sel);
+                self.needs_clear = true;
+            }
+            KeyCode::Char('f') => self.follow = !self.follow,
+            KeyCode::Char('r') => self.select(self.sel),
+            KeyCode::Char('o') => {
+                if let Some(p) = self.current_path() {
+                    open_external(&p);
+                    self.flash(format!("opened {}", crate::item::file_name(&p)));
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(p) = self.current_path() {
+                    copy_osc52(&p.to_string_lossy());
+                    self.flash("path copied".into());
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn list_key(&mut self, code: KeyCode, cursor: usize) -> bool {
+        let last = self.items.len().saturating_sub(1);
+        let cursor = match code {
+            KeyCode::Char('q') => return false,
+            KeyCode::Up | KeyCode::Char('k') => cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (cursor + 1).min(last),
+            KeyCode::PageUp => cursor.saturating_sub(10),
+            KeyCode::PageDown => (cursor + 10).min(last),
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => last,
+            KeyCode::Enter => {
+                self.list = None;
+                self.needs_clear = true;
+                self.goto(cursor);
+                return true;
+            }
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('L') => {
+                self.list = None;
+                self.needs_clear = true;
+                return true;
+            }
+            _ => cursor,
+        };
+        self.list = Some(cursor);
+        true
+    }
+
+    fn goto(&mut self, i: usize) {
+        if i != self.sel || !matches!(self.slot, Slot::Ready(_)) {
+            self.follow &= self.set_range(i).end == self.items.len();
+            self.select(i);
+        }
+    }
+
+    fn current_path(&self) -> Option<PathBuf> {
+        match &self.slot {
+            Slot::Ready(v) => Some(v.path().to_path_buf()),
+            _ => self.items.get(self.sel).and_then(|i| i.paths.first().cloned()),
+        }
+    }
+
+    fn flash(&mut self, msg: String) {
+        self.flash = Some((msg, Instant::now()));
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let note = self.items.get(self.sel).and_then(|it| it.note.clone()).filter(|_| self.list.is_none());
+        let note_h = note.as_deref().map_or(0, |n| wrapped_height(n, f.area().width.saturating_sub(4)).min(6));
+        let [head, info, note_area, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(note_h),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+        f.render_widget(self.header(head.width), head);
+        let body = body.inner(ratatui::layout::Margin::new(1, 0));
+        if self.help {
+            f.render_widget(Paragraph::new(self.help_text()).wrap(ratatui::widgets::Wrap { trim: false }), body);
+            f.render_widget(Line::from(" any key closes help").fg(DIM), foot);
+            return;
+        }
+        if let Some(cursor) = self.list {
+            f.render_widget(
+                Paragraph::new(format!(" {} · {}", plural(self.items.len(), "item"), plural(self.set_count(), "set")))
+                    .fg(DIM),
+                info,
+            );
+            self.draw_list(f, body, cursor);
+            f.render_widget(self.footer(), foot);
+            return;
+        }
+        if let Some(n) = note {
+            let area = note_area.inner(ratatui::layout::Margin::new(1, 0));
+            f.render_widget(Paragraph::new(n).fg(Color::White).wrap(ratatui::widgets::Wrap { trim: true }), area);
+        }
+        let pos = match self.items.get(self.sel).map(|_| self.set_range(self.sel)) {
+            Some(set) if set.len() > 1 => format!("set {}/{} · ", self.sel - set.start + 1, set.len()),
+            _ => String::new(),
+        };
+        match &mut self.slot {
+            Slot::Empty => {
+                f.render_widget(
+                    Paragraph::new(empty_text()).fg(DIM).wrap(ratatui::widgets::Wrap { trim: false }),
+                    body,
+                );
+            }
+            Slot::Loading(_) => f.render_widget(Paragraph::new(" loading…").fg(DIM), body),
+            Slot::Failed(e) => {
+                let msg = format!(" ⚠ {e}\n\n o  open externally");
+                f.render_widget(
+                    Paragraph::new(msg).fg(Color::Yellow).wrap(ratatui::widgets::Wrap { trim: false }),
+                    body,
+                );
+            }
+            Slot::Ready(v) => {
+                f.render_widget(Paragraph::new(format!(" {pos}{}", v.info())).fg(DIM), info);
+                v.render(f, body);
+            }
+        }
+        f.render_widget(self.footer(), foot);
+    }
+
+    fn help_text(&self) -> Text<'static> {
+        let section = |title: &str, keys: &[(&str, &str)]| {
+            let mut lines = vec![Line::from(title.to_string()).bold()];
+            lines.extend(keys.iter().map(|(k, what)| {
+                Line::from(vec![Span::raw(format!("  {k:<10}")).fg(ACCENT), Span::raw(what.to_string())])
+            }));
+            lines.push(Line::default());
+            lines
+        };
+        let mut lines = Vec::new();
+        if let Slot::Ready(v) = &self.slot
+            && !v.keys().is_empty()
+        {
+            lines.extend(section("This item", &v.keys()));
+        }
+        lines.extend(section(
+            "Anywhere",
+            &[
+                ("n / p", "next / previous item"),
+                ("tab", "list of everything, grouped by set"),
+                ("G", "jump to the newest set and follow new media"),
+                ("g", "first item"),
+                ("f", "toggle following new media"),
+                ("o", "open in the system viewer"),
+                ("y", "copy the file path"),
+                ("r", "reload this item"),
+                ("q", "quit"),
+            ],
+        ));
+        let proto = format!("{:?}", self.picker.protocol_type()).to_lowercase();
+        let font = self.picker.font_size();
+        lines.push(Line::from(format!("graphics: {proto} · cell {}×{} px", font.width, font.height)).fg(DIM));
+        Text::from(lines)
+    }
+
+    fn set_count(&self) -> usize {
+        1 + self.items.windows(2).filter(|w| w[0].batch != w[1].batch || w[0].batch == 0).count()
+    }
+
+    fn draw_list(&self, f: &mut Frame, area: Rect, cursor: usize) {
+        let mut lines = Vec::new();
+        let mut cursor_line = 0;
+        for (i, it) in self.items.iter().enumerate() {
+            if i == 0 || it.batch != self.items[i - 1].batch || it.batch == 0 {
+                let n = self.set_range(i).len();
+                let count = if n > 1 { format!(" · {n} items") } else { String::new() };
+                lines.push(Line::from(format!("── {} · {}{count}", it.source, ago(it.batch))).fg(Color::DarkGray));
+            }
+            if i == cursor {
+                cursor_line = lines.len();
+            }
+            let style = match (i == cursor, i == self.sel) {
+                (true, _) => Style::new().bg(Color::DarkGray).fg(Color::White),
+                (false, true) => Style::new().fg(ACCENT),
+                _ => Style::new(),
+            };
+            let mut spans = vec![
+                Span::raw(if i == cursor { "▸" } else { " " }),
+                Span::raw(format!("{:>3} ", i + 1)).fg(DIM),
+                Span::raw(format!("{:<8}", format!("{:?}", it.kind).to_lowercase())).fg(ACCENT),
+                Span::raw(it.label()),
+            ];
+            if let Some(note) = it.note.as_deref().and_then(|n| n.lines().next()) {
+                spans.push(Span::raw(format!("  {note}")).fg(DIM));
+            }
+            lines.push(Line::from(spans).style(style));
+        }
+        let height = area.height.max(1) as usize;
+        let scroll = (cursor_line + 2).saturating_sub(height);
+        f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
+    }
+
+    fn header(&self, width: u16) -> Line<'static> {
+        let project = match &self.scope {
+            queue::Scope::Project(p) => crate::item::file_name(p),
+            queue::Scope::All => "all projects".into(),
+        };
+        let mut spans =
+            vec![Span::raw(" lightbox ").bold().fg(Color::Black).bg(ACCENT), Span::raw(format!(" {project} ")).fg(DIM)];
+        if let Some(it) = self.items.get(self.sel) {
+            spans.push(Span::raw(format!("{}/{} ", self.sel + 1, self.items.len())).fg(DIM));
+            spans.push(Span::raw(format!("{:?} ", it.kind).to_lowercase()).fg(ACCENT));
+            let used: usize = spans.iter().map(|s| s.width()).sum();
+            spans.push(Span::raw(truncate(&it.label(), (width as usize).saturating_sub(used + 12))).bold());
+        }
+        if self.unseen > 0 {
+            spans.push(Span::raw(format!("  ● {} new · G", self.unseen)).bold().fg(Color::Yellow));
+        } else if self.follow {
+            spans.push(Span::raw("  ● live").fg(Color::Green));
+        }
+        Line::from(spans)
+    }
+
+    fn footer(&self) -> Line<'static> {
+        if let Some((msg, _)) = &self.flash {
+            return Line::from(format!(" {msg}")).fg(Color::Green);
+        }
+        let keys = if self.list.is_some() {
+            vec![("↑↓", "move"), ("enter", "open"), ("tab", "close"), ("q", "quit")]
+        } else {
+            let mut keys = match &self.slot {
+                Slot::Ready(v) => v.keys(),
+                _ => vec![],
+            };
+            keys.extend([("n/p", "item"), ("tab", "list"), ("?", "help")]);
+            keys
+        };
+        let mut spans = vec![Span::raw(" ")];
+        for (k, what) in keys {
+            spans.push(Span::styled(k, Style::new().fg(ACCENT)));
+            spans.push(Span::raw(format!(" {what}  ")).fg(DIM));
+        }
+        Line::from(spans)
+    }
+}
+
+fn empty_text() -> String {
+    [
+        "Waiting for media…",
+        "",
+        "shell   lightbox show shot.png",
+        "        lightbox compare before.png after.png",
+        "reply   ![label](out.wav)  or a ```review block",
+        "",
+        "`lightbox setup` prints the Claude Code / Codex wiring.",
+    ]
+    .join("\n")
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn wrapped_height(text: &str, width: u16) -> u16 {
+    let w = width.max(1) as usize;
+    text.lines().map(|l| l.chars().count().div_ceil(w).max(1) as u16).sum()
+}
+
+fn ago(batch_ms: u64) -> String {
+    if batch_ms == 0 {
+        return "earlier".into();
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    match now.saturating_sub(batch_ms) / 1000 {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s if s < 86400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86400),
+    }
+}
+
+/// Draws an image scaled to fit, centred in `area`; returns where it landed.
+pub fn draw_image(f: &mut Frame, area: Rect, proto: &mut StatefulProtocol) -> Rect {
+    draw_image_with(f, area, proto, Resize::Scale(Some(FilterType::Triangle)))
+}
+
+/// Like `draw_image`, but never enlarges: keeps per-frame terminal output small for video.
+pub fn draw_image_no_upscale(f: &mut Frame, area: Rect, proto: &mut StatefulProtocol) -> Rect {
+    draw_image_with(f, area, proto, Resize::Fit(Some(FilterType::Triangle)))
+}
+
+fn draw_image_with(f: &mut Frame, area: Rect, proto: &mut StatefulProtocol, resize: Resize) -> Rect {
+    let size = proto.size_for(resize.clone(), area.as_size());
+    let x = area.x + area.width.saturating_sub(size.width) / 2;
+    let y = area.y + area.height.saturating_sub(size.height) / 2;
+    let target = Rect::new(x, y, size.width, size.height).intersection(area);
+    f.render_stateful_widget(StatefulImage::default().resize(resize), target, proto);
+    target
+}
+
+pub fn fmt_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.0} KB", n as f64 / 1024.0),
+        n => format!("{n} B"),
+    }
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let keep: String = s.chars().take(max.saturating_sub(1)).collect();
+    format!("{keep}…")
+}
+
+/// Clipboard via OSC 52: works locally, over SSH and through tmux in most terminals.
+fn copy_osc52(text: &str) {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+}
