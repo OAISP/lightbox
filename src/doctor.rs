@@ -55,6 +55,15 @@ pub fn run(project: &Path) {
     }
 
     match crate::speak::config() {
+        Ok(Some(tts)) if tts.key_exposed() => row(
+            Mark::Bad,
+            "speech",
+            &format!(
+                "{}; others can read the key: chmod 600 {}",
+                tts.describe(),
+                crate::speak::config_path().display()
+            ),
+        ),
         Ok(Some(tts)) => row(Mark::Good, "speech", &tts.describe()),
         Ok(None) if std::env::var_os("LIGHTBOX_TTS").is_some() => row(Mark::Off, "speech", "muted (LIGHTBOX_TTS)"),
         Ok(None) => row(Mark::Off, "speech", "not configured: add [tts] to config.toml (see README)"),

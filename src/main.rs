@@ -50,7 +50,7 @@ enum Cmd {
     Compare(ShowArgs),
     /// Show many images as a grid; globs allowed.
     Gallery(ShowArgs),
-    /// Extract ```review blocks and ![](media) links from text (a file, or stdin).
+    /// Extract ```review blocks and ![](media) links from text (a file, or stdin), and say its <speak> blocks.
     Parse {
         file: Option<String>,
         /// Print the parsed items as JSON instead of queueing them.
@@ -79,19 +79,19 @@ enum Cmd {
     Doctor,
     /// Print the user's review feedback the agent hasn't seen yet.
     Feedback,
-    /// Say text aloud through the speech endpoint in config.toml; reads stdin without TEXT
+    /// Say text aloud through the speech endpoint in config.toml (text from stdin when omitted).
     Speak {
         text: Option<String>,
-        /// Voice for this text instead of the configured one
+        /// Voice for this text instead of the configured one.
         #[arg(long)]
         voice: Option<String>,
-        /// Say only the <speak> blocks of an agent reply
+        /// Say only the <speak> blocks of an agent reply.
         #[arg(long)]
         reply: bool,
-        /// Stop speaking
+        /// Stop speaking.
         #[arg(long, conflicts_with_all = ["text", "voice", "reply"])]
         stop: bool,
-        /// Record errors for `doctor` instead of printing them
+        /// Record errors for `doctor` instead of printing them.
         #[arg(long, hide = true)]
         background: bool,
     },
@@ -115,10 +115,10 @@ struct ShowArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    // Output piped into `head` or `grep -q` ends quietly instead of panicking. Not in the pane:
-    // its audio thread needs the write error when a player exits.
+    // Output piped into `head` or `grep -q` ends quietly instead of panicking. Not where audio
+    // plays: the thread feeding the player needs the write error when the player exits.
     #[cfg(unix)]
-    if !matches!(cli.cmd, Cmd::Pane { .. }) {
+    if !matches!(cli.cmd, Cmd::Pane { .. } | Cmd::Speak { .. }) {
         // SAFETY: restoring the default disposition before any other thread exists.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }

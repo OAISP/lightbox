@@ -97,6 +97,16 @@ impl Tts {
         self.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY")
     }
 
+    /// A key written in the config file, while others can read the file.
+    pub fn key_exposed(&self) -> bool {
+        #[cfg(unix)]
+        if self.api_key.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            return fs::metadata(config_path()).is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+        }
+        false
+    }
+
     /// One line for `doctor`.
     pub fn describe(&self) -> String {
         let key = match (&self.api_key, self.api_key()) {
