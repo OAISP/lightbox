@@ -86,7 +86,7 @@ pub fn kind_for_path(p: &Path) -> Option<Kind> {
     }
 }
 
-fn resolve(base: &Path, raw: &str) -> PathBuf {
+pub fn resolve(base: &Path, raw: &str) -> PathBuf {
     let raw = raw.trim();
     let p = match raw.strip_prefix("~/") {
         Some(rest) => home_dir().map_or_else(|| PathBuf::from(raw), |h| h.join(rest)),

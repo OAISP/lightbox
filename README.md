@@ -1,6 +1,8 @@
 # lightbox
 
-A native terminal pane for reviewing what coding agents produce: images, animated GIFs, before/after comparisons, galleries, audio and video. Works with Claude Code, Codex, pi and anything that can run a command, in any terminal, with no browser and no server.
+English | [简体中文](README.zh-CN.md)
+
+A terminal pane for reviewing what coding agents make: images, GIFs, comparisons, galleries, audio and video. It works with Claude Code, Codex and pi, in your terminal, with no browser and no server.
 
 ```
 ┌─ claude / codex ───────────────┬─ lightbox ───────────────────────┐
@@ -13,141 +15,192 @@ A native terminal pane for reviewing what coding agents produce: images, animate
 └────────────────────────────────┴──────────────────────────────────┘
 ```
 
-- **Zero effort for the agent.** It writes ordinary markdown in its reply; a hook picks it up when the turn ends.
-- **Real review, not just display.** Swipe and pixel-diff comparisons, audio waveforms with playback, a video filmstrip, notes on every item, and sets you can step through. Approve, reject or comment, and the agent gets your feedback on its next turn.
-- **Agents can talk.** Text in `<speak>…</speak>` is read aloud through any OpenAI-compatible speech endpoint.
-- **Native everywhere.** Kitty, iTerm2 and Sixel graphics, with Unicode half-blocks wherever those aren't supported. Linux, macOS, Windows and WSL.
+- **Agents write markdown.** A hook picks it up when the turn ends; the agent runs no commands.
+- **Review, not just display.** Swipe and pixel-diff comparisons, waveforms, a video filmstrip. Approve, reject or comment, and the agent gets your feedback on its next turn.
+- **Speech.** `<speak>…</speak>` is read aloud through any OpenAI-compatible speech endpoint.
+- **Your own tags.** Map a tag like `<imagine>…</imagine>` to any script; media it produces shows up in the pane.
+- **Native graphics.** Kitty, iTerm2 and Sixel, or Unicode half-blocks elsewhere. Linux, macOS, Windows and WSL.
 
-## Install
-
-```sh
-curl -sSL https://raw.githubusercontent.com/OAISP/lightbox/main/install.sh | sh
-```
-
-The installer downloads the release binary for your platform (Linux or macOS, x86-64 or ARM64), verifies its checksum, and installs it to `/usr/local/bin` or `~/.local/bin` without using sudo. On Windows, download `lightbox_windows_amd64.zip` from [Releases](https://github.com/OAISP/lightbox/releases). To build from source, run `cargo install --git https://github.com/OAISP/lightbox` (Rust 1.90+).
-
-Video, and audio formats that the built-in decoder doesn't read (such as Opus), need `ffmpeg` on `PATH`.
-
-## Setup
+## Quick start
 
 ```sh
-lightbox setup
+curl -sSL https://raw.githubusercontent.com/OAISP/lightbox/main/install.sh | sh   # then offers to run setup
+lightbox setup     # connects Claude Code, Codex and pi
+lightbox doctor    # checks agents, media tools and terminal
 ```
 
-Setup finds Claude Code, Codex and pi, shows what it will change, and asks first:
+Start a new agent session and ask it to show you something.
 
-| Agent | What setup adds |
-|---|---|
-| Claude Code | `Stop` and `UserPromptSubmit` hooks in `settings.json`; instructions in `CLAUDE.md` |
-| Codex | `notify` in `config.toml` (left alone if another program already uses it; Codex allows one); instructions in `AGENTS.md` |
-| pi | the [lightbox extension](integrations/pi/lightbox.ts) in `extensions/`; instructions in `AGENTS.md` |
+- **Windows:** download `lightbox_windows_amd64.zip` from [Releases](https://github.com/OAISP/lightbox/releases).
+- **From source:** `cargo install --git https://github.com/OAISP/lightbox` (Rust 1.90+).
+- **ffmpeg** on `PATH` is needed for video and for audio formats such as Opus.
 
-Re-running changes nothing. Originals are kept as `*.lightbox-backup`. `lightbox setup --uninstall` removes everything setup added, and `lightbox setup --print` shows the manual steps instead. `lightbox doctor` checks the setup, ffmpeg, audio playback and terminal support.
+## Showing media
 
-## Usage
-
-### In replies
-
-One file is a markdown image; the optional title is the note:
+In a reply, one file is a markdown image, and its title becomes the note:
 
 ```markdown
-![Login screen](shots/login.png "Button is now aligned with the input")
+![Login screen](shots/login.png "Button now lines up with the input")
 ```
 
-Several files go in a `review` block. Each line is one item, and indented lines below it become its note:
+A `review` block holds several files as a set. Each line is one item, and indented lines become its note:
 
 ````markdown
 ```review
-compare: shots/before.png | shots/after.png "Navbar fix"
-  Logo is centred now; check the right edge at 768px.
-audio: out/tts.wav
-  Warmer voice, about 10% slower.
+compare: before.png | after.png "Navbar fix"
+  Logo centred; check the right edge at 768px.
+audio: out/voice.wav
 video: demo.mp4 @ 0:04
 gallery: icons/*.png
 ```
 ````
 
-Kinds are `image`, `audio`, `video`, `compare` and `gallery`. Without a prefix, the kind comes from the file extension. Paths resolve against the session's working directory, and files that don't exist are skipped. In a terminal without lightbox, the block reads as plain text.
+- **Kinds:** `image`, `audio`, `video`, `compare` and `gallery`. Without a prefix, the kind comes from the file extension.
+- **Paths** resolve against the session's directory.
+- **Skipped:** missing files, and anything inside other code blocks or inline code.
 
-### From the shell
+From a shell or a script:
 
 ```sh
-lightbox show shot.png voice.wav demo.mp4 --note "What to notice"
+lightbox show shot.png voice.wav --note "What to notice"
 lightbox compare before.png after.png
-lightbox audio out.wav --at 0:04
-lightbox gallery 'shots/*.png'
 lightbox parse < reply.md
-lightbox speak "Build is green"
 ```
 
-Items queued together form a **set**. The pane opens a set at its first item, and `n`/`p` step through it.
+## The pane
 
-### Feedback
+The pane splits the agent's own terminal pane, even after you switch tabs:
 
-In the pane, `a` approves an item, `x` rejects it and `c` adds a comment. Claude Code and pi add your feedback to the agent's next turn automatically. Codex agents read it with `lightbox feedback`.
+| Terminal | Opens |
+|---|---|
+| tmux, WezTerm, iTerm2, kitty (remote control on) | when media arrives |
+| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab) |
+| anything else | run `lightbox pane` in a second tab |
 
-### Speech
+- **One pane per project** (the enclosing git repo); `lightbox pane --all` shows every project.
+- **Closing:** a pane closes when its agent's session ends. `q` hides it until new media arrives, and `lightbox open` brings it back.
 
-Agents can say things aloud: text in a reply's `<speak>…</speak>` (optionally `<speak voice="name">`) is read out when the turn ends. Speech uses any server that implements OpenAI's `/v1/audio/speech`, hosted or local (such as Kokoro-FastAPI). Configure it in `~/.config/lightbox/config.toml` (`%APPDATA%\lightbox\config.toml` on Windows):
+| Keys | |
+|---|---|
+| everywhere | `n`/`p` next/previous · `a`/`x`/`c` approve/reject/comment · `tab` list · `G` newest · `o` open externally · `y` copy path · `?` help · `q` quit |
+| image, GIF | `space` play/pause · `←` `→` frames |
+| compare | `1`–`4` side-by-side/swipe/blink/diff · `m` next mode · `←` `→` move the swipe |
+| gallery | arrows select · `enter` full size |
+| audio, video | `space` play/pause · `←` `→` seek · `[` `]` filmstrip (video) |
+
+**Feedback:** Claude Code and pi add your approvals, rejections and comments to the agent's next turn. Codex agents read them with `lightbox feedback`.
+
+## Speech
+
+Add a `[tts]` section to `~/.config/lightbox/config.toml` (`%APPDATA%\lightbox\config.toml` on Windows). Any server that implements OpenAI's `/v1/audio/speech` works, hosted or local:
 
 ```toml
 [tts]
 endpoint = "http://localhost:8880/v1"
 model = "kokoro"
 voice = "af_heart"
-# api_key = "…"                    # or read from api_key_env, default OPENAI_API_KEY
-# instructions = "Calm and brief"  # for models that take a style prompt
-# speed = 1.0
-# response_format = "pcm"          # for servers that only send raw 24 kHz PCM; default "wav"
-# warm_up = 1.5                    # seconds of silence first, so Bluetooth earbuds are awake; 0 when wired
 ```
 
-Then run `lightbox setup` again so agents learn the tag; setup only teaches it once speech is configured. Speech plays in the background, without the pane. A new reply cuts off the previous one, `lightbox speak --stop` silences it, and `lightbox doctor` shows the last background error.
+Then run `lightbox setup` again so agents learn `<speak>…</speak>`.
 
-## The pane
+- **Playback:** speech plays in the background after the turn. A newer reply cuts off the previous one, and `lightbox speak --stop` silences it.
+- **Testing:** `lightbox speak "hello"` checks your setup.
+- **More settings:** see [config.toml](#configtoml) for keys, voices and Bluetooth warm-up.
 
-The pane opens by splitting the agent's own terminal pane, even if you have switched to another tab:
+## Reply tags
 
-| Terminal | When the pane opens |
+Map a tag name to a program:
+
+```toml
+[tags.imagine]
+run = ["/home/me/bin/gen-image"]
+description = "Illustrate an idea for the user: a text prompt becomes an image in the review pane"
+```
+
+After the turn, each `<imagine size="1024x768">a cat reviewing a pull request</imagine>` in the reply runs the program in the background:
+
+| | |
 |---|---|
-| tmux, WezTerm, iTerm2, kitty (remote control on) | When media arrives, beside the agent |
-| Windows Terminal, zellij | These can only split the focused tab, so after a project's first media the pane opens when you next submit a prompt (Claude Code, pi) |
-| Anything else | Run `lightbox pane` in a second tab |
+| stdin | the tag's text |
+| environment | `LIGHTBOX_ATTR_<NAME>` for each attribute (`LIGHTBOX_ATTR_SIZE`), `LIGHTBOX_TAG`, `LIGHTBOX_PROJECT`, and `LIGHTBOX_OUT`, a fresh output folder kept for a week |
+| working directory | the project |
+| stdout | each line that is a path to a media file shows in the pane, noted with the tag's text |
+| failure | a non-zero exit, a timeout or skipped calls show in `lightbox doctor` |
 
-Each project gets its own pane: a project is the enclosing git repository, so concurrent agent sessions don't mix their media. `lightbox pane --all` shows every project. A pane closes when its agent's terminal session ends. `q` closes it until new media arrives, and `lightbox open` reopens it.
+A complete tag script:
 
-| View | Keys |
+```sh
+#!/bin/sh
+curl -sf --data-binary @- https://images.internal/generate -o "$LIGHTBOX_OUT/out.png" &&
+  echo "$LIGHTBOX_OUT/out.png"
+```
+
+- **Running:** tags run in parallel with each other and with speech, never through a shell.
+- **Agent instructions:** run `lightbox setup` after adding a tag; it writes each `description` into the agents' instructions.
+- **Safety:** a tag runs with no permission prompt, so use programs whose worst case on unexpected input is harmless, such as showing, notifying or generating. Don't use programs that change state.
+
+## Reference
+
+### Commands
+
+| Command | |
 |---|---|
-| Image / GIF | `space` play/pause, `←` `→` step frames |
-| Compare | `1` side-by-side, `2` swipe (`←` `→` move the split), `3` blink (`space` flips), `4` pixel diff, `m` next mode |
-| Gallery | arrows select, `enter` full size |
-| Audio | `space` play/pause, `←` `→` seek, `0` restart |
-| Video | `space` play/pause, `←` `→` seek, `[` `]` filmstrip frames |
+| `setup [--uninstall\|--print]` | connect agents; re-running changes nothing, and originals are kept as `*.lightbox-backup` |
+| `doctor` | check agents, ffmpeg, audio, speech, tags, terminal and the pane |
+| `show`, `image`, `audio`, `video`, `compare`, `gallery` | queue files; `--note`, `--title`, `--at 1:23` |
+| `parse [file]` | queue media and run the tags found in a reply (stdin by default) |
+| `pane [--all]`, `open` | run the pane yourself, or open it beside this terminal |
+| `feedback` | print review feedback the agent hasn't seen |
+| `speak [text] [--voice v] [--stop]` | say text, or stop speaking |
+| `clear` | empty the queue |
 
-Everywhere: `n`/`p` next/previous, `a`/`x`/`c` approve/reject/comment, `tab` list of all items, `G` newest set, `o` open in the system viewer, `y` copy path, `?` help, `q` quit. `Esc` only backs out of the list, help or a gallery's full view; it never closes the pane.
+### What setup changes
 
-## Configuration
-
-| Variable | Effect |
+| Agent | Files |
 |---|---|
-| `LIGHTBOX_PROTOCOL` | Force `kitty`, `iterm2`, `sixel` or `halfblocks` instead of querying the terminal |
-| `LIGHTBOX_AUTOSPLIT=0` | Never split the terminal; run `lightbox pane` yourself |
-| `LIGHTBOX_TTS=off` | Don't speak |
-| `LIGHTBOX_CONFIG` | Config file path instead of the default above |
-| `LIGHTBOX_HOME` | State directory (default: `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox`, `%LOCALAPPDATA%\lightbox`) |
+| Claude Code | `Stop` and `UserPromptSubmit` hooks in `settings.json`, and a marked section in `CLAUDE.md` |
+| Codex | `notify` in `config.toml` (left alone if another program owns it), and a marked section in `AGENTS.md` |
+| pi | [`extensions/lightbox.ts`](integrations/pi/lightbox.ts), and a marked section in `AGENTS.md` |
 
-## Notes
+### config.toml
 
-- **Audio** is decoded in pure Rust. macOS and Windows play it through rodio. Linux pipes it to `pw-play`, `paplay`, `aplay` or `ffplay`, so builds need no ALSA headers and WSLg works.
-- **Over SSH**, images and video work. Audio plays on the remote machine; no terminal protocol carries sound.
+| Key | Default | |
+|---|---|---|
+| `tts.endpoint`, `tts.model`, `tts.voice` | required | the server URL (`…/v1` or the full `…/audio/speech`), the model and the voice |
+| `tts.api_key` / `tts.api_key_env` | `$OPENAI_API_KEY` | the key; local servers usually need none (if you put it in the file, `chmod 600` it) |
+| `tts.instructions`, `tts.speed` | — | a style prompt (for models that take one), and speed from 0.25 to 4 |
+| `tts.response_format` | `"wav"` | `"pcm"` for servers that only send raw 24 kHz PCM |
+| `tts.warm_up` | `1.5` | seconds of silence before speech, so Bluetooth earbuds are awake; `0` when wired |
+| `tags.<name>.run`, `.description` | required | the program and arguments, and when agents should use the tag |
+| `tags.<name>.timeout`, `.max_per_reply` | `120`, `3` | seconds before the program is killed, and calls per reply |
+
+### Environment
+
+| Variable | |
+|---|---|
+| `LIGHTBOX_PROTOCOL` | force `kitty`, `iterm2`, `sixel` or `halfblocks` |
+| `LIGHTBOX_AUTOSPLIT=0` | never split; run `lightbox pane` yourself |
+| `LIGHTBOX_TTS=off` | mute speech |
+| `LIGHTBOX_CONFIG` | the config file path |
+| `LIGHTBOX_HOME` | the state directory (default `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox` on macOS, `%LOCALAPPDATA%\lightbox` on Windows) |
+
+## How it works
+
+1. **Hook:** when a turn ends, the agent's hook (Claude Code `Stop`, Codex `notify`, the pi extension) hands the reply to `lightbox hook`.
+2. **Queue:** media goes into a per-project queue under `LIGHTBOX_HOME`, and lightbox opens the pane if needed. Speech and tags run in a detached process, so the agent never waits.
+3. **Pane:** the pane follows the queue. Your feedback is stored per project, and the `UserPromptSubmit` hook (or pi's equivalent) adds it to the next turn.
+
+Audio is decoded in pure Rust. Linux pipes it to `pw-play`, `paplay`, `aplay` or `ffplay` (no ALSA headers, and WSLg works); macOS and Windows use rodio. Over SSH, graphics work, but audio plays on the remote machine.
 
 ## Development
 
 ```sh
 cargo build --release
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
+
+Release: push a `v*` tag. CI builds static Linux (musl), macOS and Windows binaries with checksums.
 
 ## License
 

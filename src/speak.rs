@@ -2,19 +2,14 @@
 //! `/audio/speech` endpoint configured in `config.toml`.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::LazyLock;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::item::{home_dir, prose};
 use crate::pane::{Pcm, Stream, decode_bytes};
 use crate::queue::{now_millis, state_dir};
 
@@ -23,14 +18,6 @@ const DEFAULT_WARM_UP: f64 = 1.5;
 
 /// OpenAI's limit per request; longer text is split at sentence ends.
 const MAX_INPUT: usize = 4096;
-
-static SPEAK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?s)<speak(?:\s+voice\s*=\s*["']([^"']*)["'])?\s*>(.*?)</speak>"#).unwrap());
-
-#[derive(Deserialize)]
-struct ConfigFile {
-    tts: Option<Tts>,
-}
 
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -62,34 +49,13 @@ pub struct Speech {
     pub text: String,
 }
 
-pub fn config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("LIGHTBOX_CONFIG") {
-        return PathBuf::from(p);
-    }
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".config")))
-    };
-    base.unwrap_or_default().join("lightbox").join("config.toml")
-}
-
-fn muted() -> bool {
+pub fn muted() -> bool {
     std::env::var("LIGHTBOX_TTS").is_ok_and(|v| v == "off" || v == "0")
 }
 
 /// The `[tts]` settings; `None` when speech isn't configured or is muted with `LIGHTBOX_TTS=off`.
 pub fn config() -> Result<Option<Tts>> {
-    if muted() {
-        return Ok(None);
-    }
-    let path = config_path();
-    let text = match fs::read_to_string(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        r => r.with_context(|| format!("read {}", path.display()))?,
-    };
-    let file: ConfigFile = toml::from_str(&text).with_context(|| format!("{} is invalid", path.display()))?;
-    Ok(file.tts)
+    if muted() { Ok(None) } else { Ok(crate::config::load()?.tts) }
 }
 
 impl Tts {
@@ -107,7 +73,7 @@ impl Tts {
         #[cfg(unix)]
         if self.api_key.is_some() {
             use std::os::unix::fs::PermissionsExt;
-            return fs::metadata(config_path()).is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
+            return fs::metadata(crate::config::path()).is_ok_and(|m| m.permissions().mode() & 0o077 != 0);
         }
         false
     }
@@ -211,18 +177,14 @@ fn api_error(body: &[u8]) -> String {
 /// The `<speak>` blocks of a reply, outside code; consecutive blocks with one voice are joined.
 pub fn extract(reply: &str) -> Vec<Speech> {
     let mut out: Vec<Speech> = Vec::new();
-    for c in SPEAK.captures_iter(&prose(reply)) {
-        let text = c[2].trim();
-        if text.is_empty() {
-            continue;
-        }
-        let voice = c.get(1).map(|v| v.as_str().trim().to_string()).filter(|v| !v.is_empty());
+    for call in crate::tags::find(reply, &["speak"]) {
+        let voice = call.attr("voice").map(str::trim).filter(|v| !v.is_empty()).map(String::from);
         match out.last_mut() {
             Some(last) if last.voice == voice => {
                 last.text.push_str("\n\n");
-                last.text.push_str(text);
+                last.text.push_str(&call.text);
             }
-            _ => out.push(Speech { voice, text: text.to_string() }),
+            _ => out.push(Speech { voice, text: call.text }),
         }
     }
     out
@@ -253,10 +215,6 @@ fn chunks(text: &str, max: usize) -> Vec<&str> {
 
 fn speaking_path() -> PathBuf {
     state_dir().join("speaking")
-}
-
-fn error_path() -> PathBuf {
-    state_dir().join("speak.error")
 }
 
 /// Says each piece in order through one stream, synthesizing the next while the current one plays.
@@ -312,69 +270,25 @@ pub fn stop() {
     let _ = fs::remove_file(speaking_path());
 }
 
-/// Says `text`, or with `reply`, the `<speak>` blocks in it.
-pub fn run(text: &str, voice: Option<String>, reply: bool) -> Result<()> {
+/// Says the `<speak>` blocks of an agent reply.
+pub fn reply(tts: &Tts, reply: &str) -> Result<()> {
+    let speech = extract(reply);
+    if speech.is_empty() { Ok(()) } else { say(tts, &speech) }
+}
+
+/// Says `text`, or with `as_reply`, the `<speak>` blocks in it.
+pub fn run(text: &str, voice: Option<String>, as_reply: bool) -> Result<()> {
     let Some(tts) = config()? else {
         if muted() {
             bail!("speech is muted (LIGHTBOX_TTS=off)");
         }
-        bail!("speech isn't configured: add a [tts] section to {}", config_path().display());
+        bail!("speech isn't configured: add a [tts] section to {}", crate::config::path().display());
     };
-    let speech = if reply { extract(text) } else { vec![Speech { voice, text: text.trim().to_string() }] };
-    if speech.iter().all(|s| s.text.is_empty()) {
-        return Ok(());
+    if as_reply {
+        return reply(&tts, text);
     }
-    say(&tts, &speech)
-}
-
-/// For the background process: the last failure, shown by `doctor`, or nothing after a success.
-pub fn record(result: &Result<()>) {
-    match result {
-        Ok(()) => {
-            let _ = fs::remove_file(error_path());
-        }
-        Err(e) => {
-            let _ = fs::create_dir_all(state_dir());
-            let _ = fs::write(error_path(), format!("{e:#}"));
-        }
-    }
-}
-
-pub fn last_error() -> Option<String> {
-    fs::read_to_string(error_path()).ok()
-}
-
-/// Says a reply's `<speak>` blocks from a detached process, so the agent's turn never waits on
-/// the network. Returns whether there was anything to say.
-pub fn reply_in_background(reply: &str) -> bool {
-    if !SPEAK.is_match(reply) || extract(reply).is_empty() {
-        return false;
-    }
-    match config() {
-        Ok(Some(_)) => {}
-        Ok(None) => return false,
-        Err(e) => {
-            record(&Err(e));
-            return false;
-        }
-    }
-    let spawned = (|| -> Result<()> {
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.args(["speak", "--reply", "--background"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Out of the hook's process group, so the host ending the hook doesn't cut speech off.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000 | 0x0000_0200);
-        let mut child = cmd.spawn()?;
-        child.stdin.take().context("no stdin")?.write_all(reply.as_bytes())?;
-        Ok(())
-    })();
-    record(&spawned);
-    spawned.is_ok()
+    let text = text.trim();
+    if text.is_empty() { Ok(()) } else { say(&tts, &[Speech { voice, text: text.to_string() }]) }
 }
 
 #[cfg(test)]
