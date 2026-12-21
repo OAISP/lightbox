@@ -7,6 +7,7 @@
 #   LIGHTBOX_VERSION        pin a release, e.g. v0.1.0 (default: latest)
 #   LIGHTBOX_SKIP_VERIFY=1  install even when the checksum cannot be verified
 #   PREFIX                  install directory (default: /usr/local/bin, else ~/.local/bin)
+#   LIGHTBOX_NO_SETUP=1     skip offering `lightbox setup` afterwards
 #
 # This script never invokes sudo.
 set -eu
@@ -103,4 +104,9 @@ esac
 
 command -v ffmpeg >/dev/null 2>&1 || say "note: install ffmpeg to review video"
 say ""
-say "next: run \`${BIN} setup\` to connect Claude Code or Codex"
+# Under `curl | sh` stdin is the script, so setup asks on the terminal itself.
+if [ -t 1 ] && [ -r /dev/tty ] && [ -z "${LIGHTBOX_NO_SETUP:-}" ]; then
+  "${dest}/${BIN}" setup < /dev/tty || true
+else
+  say "next: run \`${BIN} setup\` to connect Claude Code, Codex or pi"
+fi

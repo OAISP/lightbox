@@ -45,13 +45,26 @@ jobs:
           cargo build --locked
           lb="$PWD/target/debug/lightbox"
           "$lb" --version
-          "$lb" setup | grep -q "hook claude"
+          "$lb" setup --print | grep "hook claude" > /dev/null
+
+          # Setup must merge into existing settings, and a second run must change nothing.
+          export CLAUDE_CONFIG_DIR="$RUNNER_TEMP/claude"
+          mkdir -p "$CLAUDE_CONFIG_DIR"
+          echo '{"model":"x"}' > "$CLAUDE_CONFIG_DIR/settings.json"
+          "$lb" setup --yes > /dev/null
+          grep -q "hook prompt" "$CLAUDE_CONFIG_DIR/settings.json"
+          grep -q '"model"' "$CLAUDE_CONFIG_DIR/settings.json"
+          "$lb" setup --yes | grep "already set up" > /dev/null
+          "$lb" setup --uninstall --yes > /dev/null
+          if grep -q lightbox "$CLAUDE_CONFIG_DIR/settings.json"; then
+            echo "uninstall left lightbox hooks behind"; exit 1
+          fi
 
           cd "$RUNNER_TEMP"
           printf 'GIF89a' > shot.gif
           printf '```review\nimage: shot.gif\n  a note\n```\n' > reply.md
-          "$lb" parse --print reply.md | grep -q '"note": "a note"'
-          "$lb" parse reply.md | grep -q "queued 1 item"
+          "$lb" parse --print reply.md | grep '"note": "a note"' > /dev/null
+          "$lb" parse reply.md | grep "queued 1 item" > /dev/null
 
           # A missing file must fail rather than queue a broken item.
           if "$lb" show missing.png 2> /dev/null; then
@@ -60,6 +73,9 @@ jobs:
 
           # Hooks must never fail the agent's turn, even on bad input.
           echo 'not json' | "$lb" hook claude 2> /dev/null
+          echo 'not json' | "$lb" hook prompt 2> /dev/null
+          test -z "$(echo "{\"cwd\":\"$PWD\"}" | "$lb" hook prompt)"
+          "$lb" feedback | grep "No new feedback" > /dev/null
 
   shellcheck:
     runs-on: ubuntu-latest

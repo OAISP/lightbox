@@ -178,6 +178,12 @@ impl Player {
     }
 }
 
+/// The program Linux playback pipes samples to, in order of preference.
+#[cfg(target_os = "linux")]
+pub fn linux_player() -> Option<&'static str> {
+    ["pw-play", "paplay", "aplay", "ffplay"].into_iter().find(|cmd| crate::launch::which(cmd).is_some())
+}
+
 #[cfg(target_os = "linux")]
 mod backend {
     //! Pipes raw f32 samples to whichever player the system has; no ALSA headers needed to build.
@@ -187,7 +193,6 @@ mod backend {
     use anyhow::{Result, bail};
 
     use super::Pcm;
-    use crate::launch::which;
 
     pub struct Output(Child);
 
@@ -216,7 +221,8 @@ mod backend {
                     ],
                 ),
             ];
-            let Some((cmd, args)) = candidates.into_iter().find(|(cmd, _)| which(cmd).is_some()) else {
+            let player = super::linux_player();
+            let Some((cmd, args)) = candidates.into_iter().find(|(cmd, _)| Some(*cmd) == player) else {
                 bail!("no audio player found (install pipewire, pulseaudio-utils, alsa-utils or ffmpeg)");
             };
             let mut child = Command::new(cmd)

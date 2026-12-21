@@ -8,18 +8,29 @@ use serde_json::Value;
 
 use crate::item::{Item, parse_markup};
 
-/// Claude Code `Stop` hook: payload on stdin, carrying `cwd` and a transcript path.
-/// Returns the items and the session's working directory.
-pub fn claude() -> Result<(Vec<Item>, PathBuf)> {
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw)?;
-    let v: Value = serde_json::from_str(&raw).context("hook payload is not JSON")?;
-    let cwd = v["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+/// Claude Code `Stop` hook, or the pi extension: JSON on stdin with `cwd` and either
+/// `last_assistant_message` or a transcript path. Returns the items and the session's working directory.
+pub fn stdin(source: &str) -> Result<(Vec<Item>, PathBuf)> {
+    let (v, cwd) = payload()?;
     let text = match v["last_assistant_message"].as_str() {
         Some(t) => t.to_string(),
         None => last_turn_from_transcript(Path::new(v["transcript_path"].as_str().context("no transcript_path")?))?,
     };
-    Ok((parse_markup(&text, &cwd, "claude"), cwd))
+    Ok((parse_markup(&text, &cwd, source), cwd))
+}
+
+/// A prompt is being submitted (Claude Code `UserPromptSubmit`, or the pi extension): JSON on stdin with `cwd`.
+pub fn prompt() -> Result<PathBuf> {
+    Ok(payload()?.1)
+}
+
+/// The JSON on stdin and the session's working directory from it.
+fn payload() -> Result<(Value, PathBuf)> {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw)?;
+    let v: Value = serde_json::from_str(&raw).context("hook payload is not JSON")?;
+    let cwd = v["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    Ok((v, cwd))
 }
 
 /// Codex `notify`: JSON passed as the last argument.

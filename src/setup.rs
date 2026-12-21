@@ -1,0 +1,380 @@
+//! Wiring lightbox into Claude Code, Codex and pi. Every integration is a pure edit of one file's
+//! text, so install, uninstall and status share one code path and re-running changes nothing.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+use crate::item::home_dir;
+
+/// Instructions for agents, for CLAUDE.md / AGENTS.md.
+pub const AGENT_GUIDE: &str = r#"## Showing media (lightbox)
+To show the user images, GIFs, audio or video, put it in your reply; a review pane picks it up when the turn ends.
+- One file: `![label](path "what to notice")`
+- Several, presented as a set in this order: a fenced `review` block, one media line each, notes indented below it:
+  ```review
+  compare: before.png | after.png "Navbar fix"
+    Logo centred; check the right edge at 768px.
+  audio: out/tts.wav
+  video: demo.mp4 @ 0:04
+  gallery: shots/*.png
+  ```
+To show something mid-task, run `lightbox show <paths> --note "..."` or pipe a review block to `lightbox parse`.
+The user can approve, reject or comment on each item; that feedback is added to your next turn, or read it with `lightbox feedback`.
+"#;
+
+const START: &str = "<!-- lightbox:start -->";
+const END: &str = "<!-- lightbox:end -->";
+const LEGACY_HEADING: &str = "## Showing media (lightbox)";
+const LEGACY_LAST_LINE: &str = "pipe a review block to `lightbox parse`.";
+const PI_EXTENSION: &str = include_str!("../integrations/pi/lightbox.ts");
+const PI_BIN_DEFAULT: &str = r#"process.env.LIGHTBOX_BIN ?? "lightbox""#;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Pi,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Pi];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Pi => "pi",
+        }
+    }
+
+    /// The agent's config directory, honouring the agents' own overrides.
+    pub fn dir(self) -> Option<PathBuf> {
+        let (var, default) = match self {
+            Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Agent::Codex => ("CODEX_HOME", ".codex"),
+            Agent::Pi => ("PI_CODING_AGENT_DIR", ".pi/agent"),
+        };
+        std::env::var_os(var).map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(default)))
+    }
+
+    pub fn installed(self) -> bool {
+        self.dir().is_some_and(|d| d.is_dir())
+    }
+}
+
+/// One file to rewrite (`new: None` deletes it).
+pub struct Edit {
+    pub path: PathBuf,
+    pub new: Option<String>,
+}
+
+/// What it takes to install (or remove) lightbox for `agent`, and anything that blocks it.
+pub fn plan(agent: Agent, exe: &str, install: bool) -> (Vec<Edit>, Vec<String>) {
+    let Some(dir) = agent.dir() else { return (Vec::new(), Vec::new()) };
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let mut edits = Vec::new();
+    let mut problems = Vec::new();
+    let mut extension = None;
+    let mut edit = |path: PathBuf, change: Result<Option<String>, String>| match change {
+        Ok(Some(new)) => edits.push(Edit { path, new: Some(new) }),
+        Ok(None) => {}
+        Err(e) => problems.push(e),
+    };
+    let guide = match agent {
+        Agent::Claude => {
+            let path = dir.join("settings.json");
+            let text = read(&path);
+            edit(path, claude_settings(&text, exe, install).map_err(|e| format!("settings.json: {e:#}")));
+            dir.join("CLAUDE.md")
+        }
+        Agent::Codex => {
+            let path = dir.join("config.toml");
+            let text = read(&path);
+            edit(path, codex_config(&text, exe, install));
+            dir.join("AGENTS.md")
+        }
+        Agent::Pi => {
+            let path = dir.join("extensions").join("lightbox.ts");
+            let want = install.then(|| pi_extension(exe));
+            if path.exists() != want.is_some() || want.as_ref().is_some_and(|w| *w != read(&path)) {
+                extension = Some(Edit { path, new: want });
+            }
+            dir.join("AGENTS.md")
+        }
+    };
+    let text = read(&guide);
+    // Removing the guide from a file that held nothing else removes the file.
+    edits.extend(guide_block(&text, install).map(|t| Edit { path: guide, new: (!t.is_empty()).then_some(t) }));
+    edits.extend(extension);
+    (edits, problems)
+}
+
+/// Writes each edit; with `backup`, keeps the first version of every file as `<name>.lightbox-backup`.
+pub fn apply(edits: &[Edit], backup: bool) -> Result<()> {
+    for e in edits {
+        if backup && e.path.exists() {
+            let backup = PathBuf::from(format!("{}.lightbox-backup", e.path.display()));
+            if !backup.exists() {
+                std::fs::copy(&e.path, &backup).with_context(|| format!("back up {}", e.path.display()))?;
+            }
+        }
+        match &e.new {
+            Some(text) => {
+                if let Some(dir) = e.path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&e.path, text).with_context(|| format!("write {}", e.path.display()))?;
+            }
+            None => std::fs::remove_file(&e.path).with_context(|| format!("remove {}", e.path.display()))?,
+        }
+    }
+    Ok(())
+}
+
+pub fn run(uninstall: bool, yes: bool) -> Result<()> {
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let agents: Vec<Agent> = Agent::ALL.into_iter().filter(|a| a.installed()).collect();
+    if agents.is_empty() {
+        println!("No Claude Code, Codex or pi config found. `lightbox setup --print` shows the manual steps.");
+        return Ok(());
+    }
+    let mut edits = Vec::new();
+    for agent in agents {
+        let (e, problems) = plan(agent, &exe, !uninstall);
+        let files: Vec<String> = e.iter().map(|e| crate::item::file_name(&e.path)).collect();
+        let status = match (files.is_empty(), uninstall) {
+            (true, false) => "already set up".to_string(),
+            (true, true) => "nothing to remove".to_string(),
+            (false, false) => format!("will update {}", files.join(", ")),
+            (false, true) => format!("will remove lightbox from {}", files.join(", ")),
+        };
+        println!("  {:<12} {status}", agent.name());
+        for p in problems {
+            println!("  {:<12} ! {p}", "");
+        }
+        edits.extend(e);
+    }
+    if edits.is_empty() {
+        return Ok(());
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            println!("Run `lightbox setup --yes` to apply.");
+            return Ok(());
+        }
+        print!("Apply? [Y/n] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim().to_ascii_lowercase().starts_with('n') {
+            return Ok(());
+        }
+    }
+    apply(&edits, !uninstall)?;
+    if uninstall {
+        println!("Done.");
+    } else {
+        println!("Done; originals kept as *.lightbox-backup. Start a new agent session to load the hooks.");
+    }
+    Ok(())
+}
+
+/// Manual steps, for configs `setup` does not find or should not touch.
+pub fn print_text() -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "lightbox".into());
+    let claude = serde_json::to_string_pretty(&claude_hooks(&exe)).unwrap_or_default();
+    format!(
+        r#"# Claude Code: ~/.claude/settings.json
+{{ "hooks": {claude} }}
+
+# Codex: ~/.codex/config.toml
+notify = [{exe:?}, "hook", "codex"]
+
+# pi: save the extension to ~/.pi/agent/extensions/
+curl -sSLo ~/.pi/agent/extensions/lightbox.ts https://raw.githubusercontent.com/OAISP/lightbox/main/integrations/pi/lightbox.ts
+
+# Add to CLAUDE.md / AGENTS.md (pi: ~/.pi/agent/AGENTS.md)
+{AGENT_GUIDE}"#
+    )
+}
+
+fn shell_word(s: &str) -> String {
+    if s.contains([' ', '\'', '"']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() }
+}
+
+/// Claude Code events lightbox hooks, and the `lightbox` arguments each runs.
+const CLAUDE_HOOKS: [(&str, &str); 2] = [("Stop", "hook claude"), ("UserPromptSubmit", "hook prompt")];
+
+fn claude_hook(exe: &str, args: &str) -> Value {
+    json!({ "type": "command", "command": format!("{} {args}", shell_word(exe)) })
+}
+
+fn claude_hooks(exe: &str) -> Value {
+    CLAUDE_HOOKS
+        .iter()
+        .map(|(event, args)| (event.to_string(), json!([{ "hooks": [claude_hook(exe, args)] }])))
+        .collect()
+}
+
+/// Adds, updates or removes lightbox's Stop and UserPromptSubmit hooks, leaving every other hook alone.
+fn claude_settings(text: &str, exe: &str, install: bool) -> Result<Option<String>> {
+    let before: Value = if text.trim().is_empty() { json!({}) } else { serde_json::from_str(text)? };
+    let mut v = before.clone();
+    let root = v.as_object_mut().context("not a JSON object")?;
+    let hooks = root.entry("hooks").or_insert_with(|| json!({})).as_object_mut().context("`hooks` is not an object")?;
+    for (event, args) in CLAUDE_HOOKS {
+        let suffix = format!(" {args}");
+        let is_ours = |h: &Value| h["command"].as_str().is_some_and(|c| c.contains("lightbox") && c.ends_with(&suffix));
+        let wanted = claude_hook(exe, args);
+        let groups = hooks.entry(event).or_insert_with(|| json!([])).as_array_mut().context("hook list")?;
+        let existing =
+            groups.iter_mut().flat_map(|g| g["hooks"].as_array_mut().into_iter().flatten()).find(|h| is_ours(h));
+        match (existing, install) {
+            (Some(h), true) => *h = wanted,
+            (None, true) => groups.push(json!({ "hooks": [wanted] })),
+            (_, false) => {
+                for g in groups.iter_mut() {
+                    if let Some(list) = g["hooks"].as_array_mut() {
+                        list.retain(|h| !is_ours(h));
+                    }
+                }
+                groups.retain(|g| g["hooks"].as_array().is_none_or(|l| !l.is_empty()));
+            }
+        }
+        if groups.is_empty() {
+            hooks.remove(event);
+        }
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+    Ok((v != before).then(|| serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))
+}
+
+/// Sets Codex's top-level `notify`. Codex runs only one notify command, so another program's is left alone.
+fn codex_config(text: &str, exe: &str, install: bool) -> Result<Option<String>, String> {
+    let want = format!("notify = [{exe:?}, \"hook\", \"codex\"]");
+    let lines: Vec<&str> = text.lines().collect();
+    let top_end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+    let start = lines[..top_end].iter().position(|l| l.split('=').next().is_some_and(|k| k.trim() == "notify"));
+    let found = start.map(|s| {
+        let mut depth = 0i32;
+        let mut end = s;
+        for (i, l) in lines.iter().enumerate().skip(s) {
+            depth += l.matches('[').count() as i32 - l.matches(']').count() as i32;
+            end = i;
+            if depth <= 0 {
+                break;
+            }
+        }
+        (s, end)
+    });
+    let rebuild = |lines: Vec<&str>| {
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    };
+    match (found, install) {
+        (Some((s, e)), _) if !lines[s..=e].join(" ").contains("lightbox") => {
+            if install {
+                Err(format!(
+                    "config.toml: notify already runs another program; Codex allows one. To use lightbox: {want}"
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        (Some((s, e)), true) if lines[s..=e].join("\n").trim() == want => Ok(None),
+        (Some((s, e)), true) => Ok(Some(rebuild([&lines[..s], &[want.as_str()], &lines[e + 1..]].concat()))),
+        (Some((s, e)), false) => Ok(Some(rebuild([&lines[..s], &lines[e + 1..]].concat()))),
+        (None, true) => Ok(Some(rebuild([&[want.as_str()], &lines[..]].concat()))),
+        (None, false) => Ok(None),
+    }
+}
+
+/// Puts the agent guide between markers (adopting an unmarked copy from earlier versions), or removes it.
+fn guide_block(text: &str, install: bool) -> Option<String> {
+    let marked = text.find(START).and_then(|s| text[s..].find(END).map(|e| (s, s + e + END.len())));
+    let legacy = || {
+        let s = text.find(LEGACY_HEADING)?;
+        let last = text[s..].find(LEGACY_LAST_LINE)? + s;
+        Some((s, text[last..].find('\n').map_or(text.len(), |n| last + n)))
+    };
+    let span = marked.or_else(legacy);
+    let block = format!("{START}\n{AGENT_GUIDE}{END}");
+    let new = match (span, install) {
+        (Some((s, e)), true) => format!("{}{block}{}", &text[..s], &text[e..]),
+        (Some((s, e)), false) => {
+            let after = text[e..].trim_start_matches('\n');
+            let before = text[..s].trim_end_matches('\n');
+            match (before.is_empty(), after.is_empty()) {
+                (true, _) => after.to_string(),
+                (false, true) => format!("{before}\n"),
+                (false, false) => format!("{before}\n\n{after}"),
+            }
+        }
+        (None, true) if text.trim().is_empty() => format!("{block}\n"),
+        (None, true) => format!("{}\n\n{block}\n", text.trim_end_matches('\n')),
+        (None, false) => return None,
+    };
+    (new != text).then_some(new)
+}
+
+fn pi_extension(exe: &str) -> String {
+    PI_EXTENSION.replace(PI_BIN_DEFAULT, &format!("process.env.LIGHTBOX_BIN ?? {exe:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXE: &str = "/bin/lightbox";
+
+    #[test]
+    fn claude_hooks_merge_and_remove_cleanly() {
+        let original =
+            r#"{"model":"opus","hooks":{"Stop":[{"hooks":[{"type":"command","command":"notify-send done"}]}]}}"#;
+        let installed = claude_settings(original, EXE, true).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&installed).unwrap();
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"], "/bin/lightbox hook prompt");
+        assert_eq!(v.as_object().unwrap().keys().next().unwrap(), "model");
+        assert!(claude_settings(&installed, EXE, true).unwrap().is_none());
+        let moved = claude_settings(&installed, "/new/lightbox", true).unwrap().unwrap();
+        assert!(moved.contains("/new/lightbox hook claude") && !moved.contains("/bin/lightbox"));
+        let removed: Value = serde_json::from_str(&claude_settings(&installed, EXE, false).unwrap().unwrap()).unwrap();
+        assert_eq!(removed, serde_json::from_str::<Value>(original).unwrap());
+    }
+
+    #[test]
+    fn codex_notify_respects_other_programs() {
+        let fresh = codex_config("model = \"o5\"\n\n[tui]\nx = 1\n", EXE, true).unwrap().unwrap();
+        assert!(fresh.starts_with("notify = [\"/bin/lightbox\", \"hook\", \"codex\"]\nmodel"));
+        assert!(codex_config(&fresh, EXE, true).unwrap().is_none());
+        assert_eq!(codex_config(&fresh, EXE, false).unwrap().unwrap(), "model = \"o5\"\n\n[tui]\nx = 1\n");
+        let other = "notify = [\n  \"notify-send\",\n]\n";
+        assert!(codex_config(other, EXE, true).is_err());
+        assert!(codex_config(other, EXE, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn pi_extension_points_at_this_binary() {
+        assert!(pi_extension(EXE).contains(r#"process.env.LIGHTBOX_BIN ?? "/bin/lightbox""#));
+    }
+
+    #[test]
+    fn guide_is_idempotent_and_adopts_legacy_copy() {
+        let installed = guide_block("# Rules\n- be terse\n", true).unwrap();
+        assert!(installed.starts_with("# Rules\n- be terse\n\n<!-- lightbox:start -->"));
+        assert!(guide_block(&installed, true).is_none());
+        assert_eq!(guide_block(&installed, false).unwrap(), "# Rules\n- be terse\n");
+        let legacy = format!("# Rules\n\n{LEGACY_HEADING}\nold\n{LEGACY_LAST_LINE}\n# More\n");
+        let adopted = guide_block(&legacy, true).unwrap();
+        assert!(!adopted.contains("old\n") && adopted.ends_with(&format!("{END}\n# More\n")));
+    }
+}

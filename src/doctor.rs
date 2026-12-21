@@ -1,0 +1,79 @@
+//! `lightbox doctor`: is each agent wired, are the media tools there, can panes open here.
+
+use std::io::IsTerminal;
+use std::path::Path;
+
+use crate::launch::{Terminal, which};
+use crate::queue::{Scope, pane_alive};
+use crate::setup::{self, Agent};
+
+enum Mark {
+    Good,
+    Bad,
+    Off,
+}
+
+fn row(mark: Mark, what: &str, detail: &str) {
+    let tty = std::io::stdout().is_terminal();
+    let mark = match (mark, tty) {
+        (Mark::Good, true) => "\x1b[32m✓\x1b[0m",
+        (Mark::Bad, true) => "\x1b[33m✗\x1b[0m",
+        (Mark::Off, true) => "\x1b[2m-\x1b[0m",
+        (Mark::Good, false) => "✓",
+        (Mark::Bad, false) => "✗",
+        (Mark::Off, false) => "-",
+    };
+    println!("  {mark} {what:<12} {detail}");
+}
+
+pub fn run(project: &Path) {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    println!("lightbox {}  {exe}\n\nAgents", env!("CARGO_PKG_VERSION"));
+    for agent in Agent::ALL {
+        if !agent.installed() {
+            row(Mark::Off, agent.name(), "not installed");
+            continue;
+        }
+        let (edits, problems) = setup::plan(agent, &exe, true);
+        match (problems.first(), edits.is_empty()) {
+            (Some(p), _) => row(Mark::Bad, agent.name(), p),
+            (None, true) => row(Mark::Good, agent.name(), "set up"),
+            (None, false) => row(Mark::Bad, agent.name(), "not set up: run `lightbox setup`"),
+        }
+    }
+
+    println!("\nMedia");
+    if which("ffmpeg").is_some() && which("ffprobe").is_some() {
+        row(Mark::Good, "ffmpeg", "video and every audio format");
+    } else {
+        row(Mark::Bad, "ffmpeg", "missing: video won't load, nor audio formats beyond wav/mp3/flac/ogg/aac");
+    }
+    #[cfg(target_os = "linux")]
+    match crate::pane::linux_player() {
+        Some(p) => row(Mark::Good, "audio", p),
+        None => row(Mark::Bad, "audio", "no player: install pipewire, pulseaudio-utils, alsa-utils or ffmpeg"),
+    }
+
+    println!("\nTerminal");
+    match Terminal::detect() {
+        _ if std::env::var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "0") => {
+            row(Mark::Off, "panes", "auto-split off (LIGHTBOX_AUTOSPLIT=0): run `lightbox pane`")
+        }
+        Some(t) if t.targets_agent_pane() => row(Mark::Good, t.name(), "panes open beside the agent"),
+        Some(t) => row(Mark::Good, t.name(), "panes open with your next prompt (it cannot target a tab)"),
+        None => row(Mark::Bad, "panes", "this terminal can't split: run `lightbox pane` in a second tab"),
+    }
+
+    println!("\nPane for {}", project.display());
+    let detected = std::fs::read_to_string(Scope::Project(project.to_path_buf()).file("json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let graphics = detected.map(|d| {
+        format!("{} graphics, {}×{} px cells", d["protocol"].as_str().unwrap_or("?"), d["font_px"][0], d["font_px"][1])
+    });
+    match (pane_alive(project), graphics) {
+        (true, g) => row(Mark::Good, "running", g.as_deref().unwrap_or("")),
+        (false, Some(g)) => row(Mark::Off, "not running", &format!("last time: {g}")),
+        (false, None) => row(Mark::Off, "not running", "never opened in this project"),
+    }
+}
