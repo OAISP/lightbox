@@ -279,14 +279,17 @@ pub fn linux_player() -> Option<&'static str> {
 #[cfg(target_os = "linux")]
 mod backend {
     //! Pipes raw f32 samples to whichever player the system has; no ALSA headers needed to build.
+    use std::io::ErrorKind;
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
 
     use super::Pcm;
 
-    fn spawn(rate: u32, channels: u16) -> Result<(Child, ChildStdin)> {
+    fn spawn(rate: u32, channels: u16) -> Result<(Child, ChildStdin, &'static str)> {
         let (r, c) = (rate.to_string(), channels.to_string());
         let layout = if channels == 1 { "mono" } else { "stereo" };
         let candidates: [(&str, Vec<&str>); 4] = [
@@ -305,14 +308,14 @@ mod backend {
         let mut child =
             Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
-        Ok((child, stdin))
+        Ok((child, stdin, cmd))
     }
 
     pub struct Output(Child);
 
     impl Output {
         pub fn start(pcm: &Pcm, from: usize) -> Result<Self> {
-            let (child, mut stdin) = spawn(pcm.rate, pcm.channels)?;
+            let (child, mut stdin, _) = spawn(pcm.rate, pcm.channels)?;
             let samples = pcm.samples.clone();
             std::thread::spawn(move || {
                 for chunk in samples[from.min(samples.len())..].chunks(8192) {
@@ -334,28 +337,54 @@ mod backend {
     }
 
     /// Output fed as audio becomes available.
+    /// A player that takes no audio for this long has stalled, usually on a sound server that
+    /// stopped responding; without a limit, speech would wait on it forever.
+    const STALL: Duration = Duration::from_secs(3);
+    const SERVER_HINT: &str = "is the sound server running? (check `pactl info`)";
+
     pub struct Sink {
         child: Child,
         stdin: Option<ChildStdin>,
+        player: &'static str,
     }
 
     impl Sink {
         pub fn open(rate: u32, channels: u16) -> Result<Self> {
-            let (child, stdin) = spawn(rate, channels)?;
-            Ok(Self { child, stdin: Some(stdin) })
+            let (child, stdin, player) = spawn(rate, channels)?;
+            // SAFETY: fcntl on a pipe this struct owns.
+            unsafe {
+                let fd = stdin.as_raw_fd();
+                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            }
+            Ok(Self { child, stdin: Some(stdin), player })
         }
 
         pub fn write(&mut self, samples: &[f32]) -> Result<()> {
             let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            self.stdin.as_mut().context("output closed")?.write_all(&bytes)?;
+            let stdin = self.stdin.as_mut().context("output closed")?;
+            let (mut rest, mut progress) = (&bytes[..], Instant::now());
+            while !rest.is_empty() {
+                match stdin.write(rest) {
+                    Ok(n) => (rest, progress) = (&rest[n..], Instant::now()),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && progress.elapsed() < STALL => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        bail!("{} stopped taking audio: {SERVER_HINT}", self.player)
+                    }
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => bail!("{} exited: {SERVER_HINT}", self.player),
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Ok(())
         }
 
         /// Ends the input; the player exits once it has played the rest.
         pub fn drain(&mut self, keep_going: &dyn Fn() -> bool) {
             self.stdin = None;
-            while keep_going() && matches!(self.child.try_wait(), Ok(None)) {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            let deadline = Instant::now() + STALL;
+            while keep_going() && Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }

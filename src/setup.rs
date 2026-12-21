@@ -159,6 +159,8 @@ pub fn apply(edits: &[Edit], backup: bool) -> Result<()> {
 }
 
 pub fn run(uninstall: bool, yes: bool) -> Result<()> {
+    // The config decides which speech and tag instructions agents get; guessing would drop them.
+    crate::config::load()?;
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let agents: Vec<Agent> = Agent::ALL.into_iter().filter(|a| a.installed()).collect();
     if agents.is_empty() {
