@@ -30,6 +30,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # ring compiles C, so the static Linux builds need musl's C compiler.
+      - name: musl C compiler
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+        env:
+          TARGET: ${{ matrix.target }}
+
       - name: build
         shell: bash
         run: |
