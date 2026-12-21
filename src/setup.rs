@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::item::home_dir;
 
 /// Instructions for agents, for CLAUDE.md / AGENTS.md.
-pub const AGENT_GUIDE: &str = r#"## Showing media (lightbox)
+const AGENT_GUIDE: &str = r#"## Showing media (lightbox)
 To show the user images, GIFs, audio or video, put it in your reply; a review pane picks it up when the turn ends.
 - One file: `![label](path "what to notice")`
 - Several, presented as a set in this order: a fenced `review` block, one media line each, notes indented below it:
@@ -24,6 +24,16 @@ To show the user images, GIFs, audio or video, put it in your reply; a review pa
 To show something mid-task, run `lightbox show <paths> --note "..."` or pipe a review block to `lightbox parse`.
 The user can approve, reject or comment on each item; that feedback is added to your next turn, or read it with `lightbox feedback`.
 "#;
+
+/// Added to the guide once speech is configured, so agents don't talk where nothing would play.
+const SPEECH_GUIDE: &str = r#"To say something aloud, wrap it in `<speak>…</speak>` in your reply; it is read out when the turn ends. Keep it to a short spoken summary, without code or paths. `<speak voice="name">` uses another voice.
+"#;
+
+/// The guide for this machine: speech instructions only where speech is set up.
+pub fn agent_guide() -> String {
+    let speech = matches!(crate::speak::config(), Ok(Some(_)));
+    format!("{AGENT_GUIDE}{}", if speech { SPEECH_GUIDE } else { "" })
+}
 
 const START: &str = "<!-- lightbox:start -->";
 const END: &str = "<!-- lightbox:end -->";
@@ -197,7 +207,8 @@ notify = [{exe:?}, "hook", "codex"]
 curl -sSLo ~/.pi/agent/extensions/lightbox.ts https://raw.githubusercontent.com/OAISP/lightbox/main/integrations/pi/lightbox.ts
 
 # Add to CLAUDE.md / AGENTS.md (pi: ~/.pi/agent/AGENTS.md)
-{AGENT_GUIDE}"#
+{}"#,
+        agent_guide()
     )
 }
 
@@ -306,7 +317,7 @@ fn guide_block(text: &str, install: bool) -> Option<String> {
         Some((s, text[last..].find('\n').map_or(text.len(), |n| last + n)))
     };
     let span = marked.or_else(legacy);
-    let block = format!("{START}\n{AGENT_GUIDE}{END}");
+    let block = format!("{START}\n{}{END}", agent_guide());
     let new = match (span, install) {
         (Some((s, e)), true) => format!("{}{block}{}", &text[..s], &text[e..]),
         (Some((s, e)), false) => {

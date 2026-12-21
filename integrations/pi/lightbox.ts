@@ -52,7 +52,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", (event, ctx) => {
 		const text = reply.join("\n");
 		reply = [];
-		if (event.aborted || !/```review|!\[/.test(text)) return;
+		if (event.aborted || !/```review|!\[|<speak/.test(text)) return;
 		void hook("pi", { cwd: ctx.cwd, last_assistant_message: text }, ctx.cwd);
 	});
 }

@@ -6,17 +6,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::item::{Item, parse_markup};
-
 /// Claude Code `Stop` hook, or the pi extension: JSON on stdin with `cwd` and either
-/// `last_assistant_message` or a transcript path. Returns the items and the session's working directory.
-pub fn stdin(source: &str) -> Result<(Vec<Item>, PathBuf)> {
+/// `last_assistant_message` or a transcript path. Returns the reply and the session's working directory.
+pub fn stdin() -> Result<(String, PathBuf)> {
     let (v, cwd) = payload()?;
     let text = match v["last_assistant_message"].as_str() {
         Some(t) => t.to_string(),
         None => last_turn_from_transcript(Path::new(v["transcript_path"].as_str().context("no transcript_path")?))?,
     };
-    Ok((parse_markup(&text, &cwd, source), cwd))
+    Ok((text, cwd))
 }
 
 /// A prompt is being submitted (Claude Code `UserPromptSubmit`, or the pi extension): JSON on stdin with `cwd`.
@@ -34,13 +32,13 @@ fn payload() -> Result<(Value, PathBuf)> {
 }
 
 /// Codex `notify`: JSON passed as the last argument.
-pub fn codex(arg: &str) -> Result<(Vec<Item>, PathBuf)> {
+pub fn codex(arg: &str) -> Result<(String, PathBuf)> {
     let v: Value = serde_json::from_str(arg).context("notify payload is not JSON")?;
     let cwd = v["cwd"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     if v["type"] != "agent-turn-complete" {
-        return Ok((Vec::new(), cwd));
+        return Ok((String::new(), cwd));
     }
-    Ok((parse_markup(v["last-assistant-message"].as_str().unwrap_or_default(), &cwd, "codex"), cwd))
+    Ok((v["last-assistant-message"].as_str().unwrap_or_default().to_string(), cwd))
 }
 
 /// Joins the assistant text written since the user's last prompt (tool results don't count as prompts).

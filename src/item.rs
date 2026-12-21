@@ -132,10 +132,16 @@ pub fn from_paths(kind: Option<Kind>, raw: &[String], base: &Path, source: &str)
 static REVIEW_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*```review[ \t]*\r?\n(.*?)^[ \t]*```").unwrap());
 static ANY_FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*```.*?^[ \t]*```").unwrap());
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]*`").unwrap());
 static MD_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\s*\)"#).unwrap());
 static DIRECTIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*(?:(\w+)\s*:\s*)?(.*?)\s*(?:@\s*([\d:.]+)s?)?\s*(?:"([^"]*)")?\s*$"#).unwrap());
+
+/// The reply without fenced or inline code, where markup is quoted rather than meant.
+pub fn prose(text: &str) -> String {
+    INLINE_CODE.replace_all(&ANY_FENCE.replace_all(text, ""), "").into_owned()
+}
 
 /// Extracts media items from agent output: ```review blocks and markdown images of local files.
 /// In a block, any line that isn't media becomes the note of the media line above it.
@@ -157,8 +163,7 @@ pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
             }
         }
     }
-    let prose = ANY_FENCE.replace_all(text, "");
-    for m in MD_IMAGE.captures_iter(&prose) {
+    for m in MD_IMAGE.captures_iter(&prose(text)) {
         let raw = m.get(2).or(m.get(3)).unwrap().as_str();
         if raw.contains("://") && !raw.starts_with("file://") || raw.starts_with("data:") {
             continue;

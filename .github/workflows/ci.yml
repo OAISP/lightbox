@@ -77,6 +77,14 @@ jobs:
           test -z "$(echo "{\"cwd\":\"$PWD\"}" | "$lb" hook prompt)"
           "$lb" feedback | grep "No new feedback" > /dev/null
 
+          # Without a [tts] config, speech is off: replies stay silent and `speak` explains why.
+          export LIGHTBOX_CONFIG="$RUNNER_TEMP/none.toml"
+          echo '{"last_assistant_message":"<speak>hi</speak>"}' | "$lb" hook claude
+          if "$lb" speak hi 2> speak.err; then
+            echo "speak without config succeeded"; exit 1
+          fi
+          grep "isn't configured" speak.err > /dev/null
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:

@@ -54,6 +54,25 @@ pub fn run(project: &Path) {
         None => row(Mark::Bad, "audio", "no player: install pipewire, pulseaudio-utils, alsa-utils or ffmpeg"),
     }
 
+    match crate::speak::config() {
+        Ok(Some(tts)) if tts.key_exposed() => row(
+            Mark::Bad,
+            "speech",
+            &format!(
+                "{}; others can read the key: chmod 600 {}",
+                tts.describe(),
+                crate::speak::config_path().display()
+            ),
+        ),
+        Ok(Some(tts)) => row(Mark::Good, "speech", &tts.describe()),
+        Ok(None) if std::env::var_os("LIGHTBOX_TTS").is_some() => row(Mark::Off, "speech", "muted (LIGHTBOX_TTS)"),
+        Ok(None) => row(Mark::Off, "speech", "not configured: add [tts] to config.toml (see README)"),
+        Err(e) => row(Mark::Bad, "speech", &format!("{e:#}")),
+    }
+    if let Some(e) = crate::speak::last_error() {
+        row(Mark::Bad, "", &format!("last background speech failed: {}", e.trim()));
+    }
+
     println!("\nTerminal");
     match Terminal::detect() {
         _ if std::env::var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "0") => {
