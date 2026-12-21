@@ -29,10 +29,24 @@ The user can approve, reject or comment on each item; that feedback is added to 
 const SPEECH_GUIDE: &str = r#"To say something aloud, wrap it in `<speak>…</speak>` in your reply; it is read out when the turn ends. Keep it to a short spoken summary, without code or paths. `<speak voice="name">` uses another voice.
 "#;
 
-/// The guide for this machine: speech instructions only where speech is set up.
+/// The guide for this machine: speech and tags only as configured, so agents don't use tags
+/// that would do nothing.
 pub fn agent_guide() -> String {
-    let speech = matches!(crate::speak::config(), Ok(Some(_)));
-    format!("{AGENT_GUIDE}{}", if speech { SPEECH_GUIDE } else { "" })
+    let config = crate::config::load().unwrap_or_default();
+    let mut guide = AGENT_GUIDE.to_string();
+    if config.tts.is_some() {
+        guide.push_str(SPEECH_GUIDE);
+    }
+    if !config.tags.is_empty() {
+        guide.push_str(
+            "These tags in your reply run programs on the user's machine once your turn ends, without blocking you; \
+             media they produce appears in the review pane:\n",
+        );
+        for (name, tag) in &config.tags {
+            guide.push_str(&format!("- `<{name}>…</{name}>`: {}\n", tag.description.trim()));
+        }
+    }
+    guide
 }
 
 const START: &str = "<!-- lightbox:start -->";

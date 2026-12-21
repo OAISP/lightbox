@@ -1,3 +1,4 @@
+mod config;
 mod doctor;
 mod feedback;
 mod hook;
@@ -7,6 +8,7 @@ mod pane;
 mod queue;
 mod setup;
 mod speak;
+mod tags;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -91,10 +93,10 @@ enum Cmd {
         /// Stop speaking.
         #[arg(long, conflicts_with_all = ["text", "voice", "reply"])]
         stop: bool,
-        /// Record errors for `doctor` instead of printing them.
-        #[arg(long, hide = true)]
-        background: bool,
     },
+    /// Background work for a reply: its tags and speech, read from stdin.
+    #[command(hide = true)]
+    Act { project: PathBuf },
     /// Empty the queue.
     Clear,
 }
@@ -115,10 +117,10 @@ struct ShowArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    // Output piped into `head` or `grep -q` ends quietly instead of panicking. Not where audio
-    // plays: the thread feeding the player needs the write error when the player exits.
+    // Output piped into `head` or `grep -q` ends quietly instead of panicking. Not where lightbox
+    // feeds other programs (audio players, tag scripts): one exiting early must be an error, not fatal.
     #[cfg(unix)]
-    if !matches!(cli.cmd, Cmd::Pane { .. } | Cmd::Speak { .. }) {
+    if !matches!(cli.cmd, Cmd::Pane { .. } | Cmd::Speak { .. } | Cmd::Act { .. }) {
         // SAFETY: restoring the default disposition before any other thread exists.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
@@ -154,8 +156,8 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&items)?);
                 return Ok(());
             }
-            let spoke = speak::reply_in_background(&text);
-            if items.is_empty() && spoke {
+            let acted = tags::in_background(&text, &project);
+            if items.is_empty() && acted {
                 Ok(())
             } else if items.is_empty() {
                 bail!("no media found: expected a ```review block or ![label](path) to an existing file")
@@ -181,7 +183,7 @@ fn main() -> Result<()> {
             };
             match reply {
                 Ok((text, cwd)) => {
-                    speak::reply_in_background(&text);
+                    tags::in_background(&text, &item::project_root(&cwd));
                     // Replies can quote examples or mention files that don't exist; only real media is shown.
                     let mut items = item::parse_markup(&text, &cwd, &host);
                     items.retain(|it| it.paths.iter().all(|p| p.is_file()));
@@ -214,7 +216,7 @@ fn main() -> Result<()> {
             speak::stop();
             Ok(())
         }
-        Cmd::Speak { text, voice, reply, background, .. } => {
+        Cmd::Speak { text, voice, reply, .. } => {
             let text = match text {
                 Some(t) => t,
                 None => {
@@ -223,12 +225,13 @@ fn main() -> Result<()> {
                     s
                 }
             };
-            let result = speak::run(&text, voice, reply);
-            if background {
-                speak::record(&result);
-                return Ok(());
-            }
-            result
+            speak::run(&text, voice, reply)
+        }
+        Cmd::Act { project } => {
+            let mut reply = String::new();
+            std::io::stdin().read_to_string(&mut reply)?;
+            tags::act(&reply, &project);
+            Ok(())
         }
         Cmd::Clear => queue::clear(),
     }

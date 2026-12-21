@@ -58,19 +58,30 @@ pub fn run(project: &Path) {
         Ok(Some(tts)) if tts.key_exposed() => row(
             Mark::Bad,
             "speech",
-            &format!(
-                "{}; others can read the key: chmod 600 {}",
-                tts.describe(),
-                crate::speak::config_path().display()
-            ),
+            &format!("{}; others can read the key: chmod 600 {}", tts.describe(), crate::config::path().display()),
         ),
         Ok(Some(tts)) => row(Mark::Good, "speech", &tts.describe()),
         Ok(None) if std::env::var_os("LIGHTBOX_TTS").is_some() => row(Mark::Off, "speech", "muted (LIGHTBOX_TTS)"),
         Ok(None) => row(Mark::Off, "speech", "not configured: add [tts] to config.toml (see README)"),
         Err(e) => row(Mark::Bad, "speech", &format!("{e:#}")),
     }
-    if let Some(e) = crate::speak::last_error() {
-        row(Mark::Bad, "", &format!("last background speech failed: {}", e.trim()));
+
+    println!("\nReply tags");
+    match crate::config::load() {
+        Ok(c) if c.tags.is_empty() => row(Mark::Off, "none", "define [tags.<name>] in config.toml (see README)"),
+        Ok(c) => {
+            for (name, tag) in &c.tags {
+                let (mark, detail) = match tag.found() {
+                    true => (Mark::Good, tag.program().to_string()),
+                    false => (Mark::Bad, format!("{} not found", tag.program())),
+                };
+                row(mark, &format!("<{name}>"), &detail);
+            }
+        }
+        Err(_) => {}
+    }
+    for (what, e) in crate::tags::errors() {
+        row(Mark::Bad, &what, &format!("last background run failed: {}", e.trim()));
     }
 
     println!("\nTerminal");

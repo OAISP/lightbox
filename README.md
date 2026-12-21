@@ -15,6 +15,7 @@ A native terminal pane for reviewing what coding agents produce: images, animate
 
 - **Zero effort for the agent.** It writes ordinary markdown in its reply; a hook picks it up when the turn ends.
 - **Real review, not just display.** Swipe and pixel-diff comparisons, audio waveforms with playback, a video filmstrip, notes on every item, and sets you can step through. Approve, reject or comment, and the agent gets your feedback on its next turn.
+- **Your own reply tags.** Map a tag like `<imagine>…</imagine>` to any script; what it produces shows up in the pane.
 - **Agents can talk.** Text in `<speak>…</speak>` is read aloud through any OpenAI-compatible speech endpoint.
 - **Native everywhere.** Kitty, iTerm2 and Sixel graphics, with Unicode half-blocks wherever those aren't supported. Linux, macOS, Windows and WSL.
 
@@ -103,6 +104,26 @@ voice = "af_heart"
 ```
 
 Then run `lightbox setup` again so agents learn the tag; setup only teaches it once speech is configured. Speech plays in the background, without the pane. A new reply cuts off the previous one, `lightbox speak --stop` silences it, and `lightbox doctor` shows the last background error.
+
+### Reply tags
+
+Define your own tags and the program each one runs, in the same `config.toml`:
+
+```toml
+[tags.imagine]
+run = ["/home/me/bin/gen-image"]   # program and arguments, never run through a shell
+description = "Illustrate an idea for the user: a text prompt becomes an image in the review pane"
+timeout = 180                       # seconds, default 120
+max_per_reply = 2                   # default 3
+```
+
+When the agent's turn ends, each `<imagine size="1024x768">a cat reviewing a pull request</imagine>` in its reply (outside code) runs the program in the background, in the project folder:
+
+- the tag's text arrives on **stdin**; attributes arrive as `LIGHTBOX_ATTR_<NAME>` (`LIGHTBOX_ATTR_SIZE=1024x768`), along with `LIGHTBOX_TAG`, `LIGHTBOX_PROJECT` and `LIGHTBOX_OUT`, a fresh folder for output files (kept for a week);
+- every line it prints that is a path to an image, GIF, audio or video file shows up in the pane, with the tag's text as the note;
+- tags run in parallel with each other and with speech; failures, timeouts and skipped calls show in `lightbox doctor`.
+
+Run `lightbox setup` after adding tags: it writes each `description` into the agents' instructions. A tag is triggered by the agent's reply, with no permission prompt, so point tags at programs whose worst case on unexpected input is harmless (showing, notifying, generating), not at ones that change things.
 
 ## The pane
 
