@@ -116,15 +116,87 @@ pub fn decode_ffmpeg(path: &Path) -> Result<Pcm> {
 
 // ── playback ────────────────────────────────────────────────────────────────
 
-/// Plays `pcm` to the end, or until `keep_going` returns false.
-pub fn play_until(pcm: &Pcm, keep_going: impl Fn() -> bool) -> Result<()> {
-    let mut out = backend::Output::start(pcm, 0)?;
-    // A stalled output device must not hold the process forever.
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(pcm.duration() + 10.0);
-    while !out.finished() && keep_going() && Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+const STREAM_RATE: u32 = 24_000;
+/// How far writing may run ahead of playback, which bounds how late a stop takes effect.
+const AHEAD: f64 = 0.2;
+
+/// One output kept open across clips, playing silence whenever nothing is ready, so an output
+/// device (such as Bluetooth earbuds) woken when it opens stays awake until the end.
+pub struct Stream {
+    sink: backend::Sink,
+    opened: Instant,
+    frames: usize,
+}
+
+impl Stream {
+    pub fn open() -> Result<Self> {
+        Ok(Self { sink: backend::Sink::open(STREAM_RATE, 1)?, opened: Instant::now(), frames: 0 })
     }
-    Ok(())
+
+    fn written(&self) -> f64 {
+        self.frames as f64 / STREAM_RATE as f64
+    }
+
+    fn write(&mut self, samples: &[f32]) -> Result<()> {
+        self.sink.write(samples)?;
+        self.frames += samples.len();
+        Ok(())
+    }
+
+    /// Writes silence up to just ahead of playback, without blocking.
+    pub fn fill(&mut self) -> Result<()> {
+        let short = self.opened.elapsed().as_secs_f64() + AHEAD - self.written();
+        if short > 0.0 {
+            self.write(&vec![0.0; (short * STREAM_RATE as f64) as usize])?;
+        }
+        Ok(())
+    }
+
+    /// Writes silence until `secs` of audio have been written in all. False once `keep_going` is.
+    pub fn pad_to(&mut self, secs: f64, keep_going: &impl Fn() -> bool) -> Result<bool> {
+        let frames = ((secs - self.written()).max(0.0) * STREAM_RATE as f64) as usize;
+        self.paced(&vec![0.0; frames], keep_going)
+    }
+
+    pub fn play(&mut self, pcm: &Pcm, keep_going: &impl Fn() -> bool) -> Result<bool> {
+        self.paced(&to_stream_format(pcm), keep_going)
+    }
+
+    fn paced(&mut self, samples: &[f32], keep_going: &impl Fn() -> bool) -> Result<bool> {
+        for chunk in samples.chunks(STREAM_RATE as usize / 20) {
+            while self.written() - self.opened.elapsed().as_secs_f64() > AHEAD {
+                if !keep_going() {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.write(chunk)?;
+        }
+        Ok(keep_going())
+    }
+
+    /// Waits for everything written to play.
+    pub fn finish(mut self, keep_going: &impl Fn() -> bool) {
+        self.sink.drain(keep_going);
+    }
+}
+
+/// Mono at `STREAM_RATE`; linear resampling is plenty for speech.
+fn to_stream_format(pcm: &Pcm) -> Vec<f32> {
+    let ch = pcm.channels.max(1) as usize;
+    let mono: Vec<f32> = pcm.samples.chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32).collect();
+    if pcm.rate == STREAM_RATE {
+        return mono;
+    }
+    let step = pcm.rate as f64 / STREAM_RATE as f64;
+    (0..(mono.len() as f64 / step) as usize)
+        .map(|i| {
+            let x = i as f64 * step;
+            let (j, t) = (x as usize, x.fract() as f32);
+            let a = mono[j];
+            a + (mono.get(j + 1).copied().unwrap_or(a) - a) * t
+        })
+        .collect()
 }
 
 /// Position is tracked by wall clock; pause and seek restart output at an offset,
@@ -208,50 +280,39 @@ pub fn linux_player() -> Option<&'static str> {
 mod backend {
     //! Pipes raw f32 samples to whichever player the system has; no ALSA headers needed to build.
     use std::io::Write;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, Stdio};
 
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, bail};
 
     use super::Pcm;
+
+    fn spawn(rate: u32, channels: u16) -> Result<(Child, ChildStdin)> {
+        let (r, c) = (rate.to_string(), channels.to_string());
+        let layout = if channels == 1 { "mono" } else { "stereo" };
+        let candidates: [(&str, Vec<&str>); 4] = [
+            ("pw-play", vec!["--rate", &r, "--channels", &c, "--format", "f32", "-"]),
+            ("paplay", vec!["--raw", "--format=float32le", "--rate", &r, "--channels", &c]),
+            ("aplay", vec!["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &r, "-c", &c, "-"]),
+            (
+                "ffplay",
+                vec!["-nodisp", "-autoexit", "-loglevel", "quiet", "-f", "f32le", "-ar", &r, "-ch_layout", layout, "-"],
+            ),
+        ];
+        let player = super::linux_player();
+        let Some((cmd, args)) = candidates.into_iter().find(|(cmd, _)| Some(*cmd) == player) else {
+            bail!("no audio player found (install pipewire, pulseaudio-utils, alsa-utils or ffmpeg)");
+        };
+        let mut child =
+            Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        Ok((child, stdin))
+    }
 
     pub struct Output(Child);
 
     impl Output {
         pub fn start(pcm: &Pcm, from: usize) -> Result<Self> {
-            let (r, c) = (pcm.rate.to_string(), pcm.channels.to_string());
-            let layout = if pcm.channels == 1 { "mono" } else { "stereo" };
-            let candidates: [(&str, Vec<&str>); 4] = [
-                ("pw-play", vec!["--rate", &r, "--channels", &c, "--format", "f32", "-"]),
-                ("paplay", vec!["--raw", "--format=float32le", "--rate", &r, "--channels", &c]),
-                ("aplay", vec!["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &r, "-c", &c, "-"]),
-                (
-                    "ffplay",
-                    vec![
-                        "-nodisp",
-                        "-autoexit",
-                        "-loglevel",
-                        "quiet",
-                        "-f",
-                        "f32le",
-                        "-ar",
-                        &r,
-                        "-ch_layout",
-                        layout,
-                        "-",
-                    ],
-                ),
-            ];
-            let player = super::linux_player();
-            let Some((cmd, args)) = candidates.into_iter().find(|(cmd, _)| Some(*cmd) == player) else {
-                bail!("no audio player found (install pipewire, pulseaudio-utils, alsa-utils or ffmpeg)");
-            };
-            let mut child = Command::new(cmd)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let mut stdin = child.stdin.take().expect("piped stdin");
+            let (child, mut stdin) = spawn(pcm.rate, pcm.channels)?;
             let samples = pcm.samples.clone();
             std::thread::spawn(move || {
                 for chunk in samples[from.min(samples.len())..].chunks(8192) {
@@ -263,17 +324,46 @@ mod backend {
             });
             Ok(Self(child))
         }
-
-        /// The player exits once it has played everything written to it.
-        pub fn finished(&mut self) -> bool {
-            matches!(self.0.try_wait(), Ok(Some(_)))
-        }
     }
 
     impl Drop for Output {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
+        }
+    }
+
+    /// Output fed as audio becomes available.
+    pub struct Sink {
+        child: Child,
+        stdin: Option<ChildStdin>,
+    }
+
+    impl Sink {
+        pub fn open(rate: u32, channels: u16) -> Result<Self> {
+            let (child, stdin) = spawn(rate, channels)?;
+            Ok(Self { child, stdin: Some(stdin) })
+        }
+
+        pub fn write(&mut self, samples: &[f32]) -> Result<()> {
+            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            self.stdin.as_mut().context("output closed")?.write_all(&bytes)?;
+            Ok(())
+        }
+
+        /// Ends the input; the player exits once it has played the rest.
+        pub fn drain(&mut self, keep_going: &dyn Fn() -> bool) {
+            self.stdin = None;
+            while keep_going() && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for Sink {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }
@@ -292,6 +382,8 @@ mod backend {
     pub struct Output {
         player: Player,
         _sink: MixerDeviceSink,
+        channels: NonZero<u16>,
+        rate: NonZero<u32>,
     }
 
     impl Output {
@@ -302,11 +394,28 @@ mod backend {
             let channels = NonZero::new(pcm.channels).context("zero channels")?;
             let rate = NonZero::new(pcm.rate).context("zero sample rate")?;
             player.append(SamplesBuffer::new(channels, rate, pcm.samples[from.min(pcm.samples.len())..].to_vec()));
-            Ok(Self { player, _sink: sink })
+            Ok(Self { player, _sink: sink, channels, rate })
+        }
+    }
+
+    /// Output fed as audio becomes available.
+    pub struct Sink(Output);
+
+    impl Sink {
+        pub fn open(rate: u32, channels: u16) -> Result<Self> {
+            Output::start(&Pcm { samples: Default::default(), rate, channels }, 0).map(Self)
         }
 
-        pub fn finished(&mut self) -> bool {
-            self.player.empty()
+        pub fn write(&mut self, samples: &[f32]) -> Result<()> {
+            let (ch, rate) = (self.0.channels, self.0.rate);
+            self.0.player.append(SamplesBuffer::new(ch, rate, samples.to_vec()));
+            Ok(())
+        }
+
+        pub fn drain(&mut self, keep_going: &dyn Fn() -> bool) {
+            while keep_going() && !self.0.player.empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
     }
 
@@ -424,5 +533,18 @@ impl ItemView for AudioView {
 
     fn leave(&mut self) {
         self.player.pause();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_become_mono_at_the_stream_rate() {
+        let stereo_48k = Pcm { samples: Arc::new([0.5, -0.5, 1.0, 1.0].repeat(4800)), rate: 48000, channels: 2 };
+        let out = to_stream_format(&stereo_48k);
+        assert_eq!(out.len(), 4800);
+        assert!(out.iter().all(|s| (0.0..=1.0).contains(s)));
     }
 }

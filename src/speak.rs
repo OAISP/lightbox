@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -14,8 +15,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::item::{home_dir, prose};
-use crate::pane::{Pcm, decode_bytes, play_until};
+use crate::pane::{Pcm, Stream, decode_bytes};
 use crate::queue::{now_millis, state_dir};
+
+/// Silence before speech starts: Bluetooth outputs drop the first second or two while they wake.
+const DEFAULT_WARM_UP: f64 = 1.5;
 
 /// OpenAI's limit per request; longer text is split at sentence ends.
 const MAX_INPUT: usize = 4096;
@@ -40,6 +44,7 @@ pub struct Tts {
     speed: Option<f64>,
     #[serde(default)]
     response_format: Format,
+    warm_up: Option<f64>,
 }
 
 /// What to ask the server for: WAV describes itself; `pcm` is OpenAI's raw 24 kHz mono s16le.
@@ -254,7 +259,7 @@ fn error_path() -> PathBuf {
     state_dir().join("speak.error")
 }
 
-/// Says each piece in order, synthesizing the next while the current one plays.
+/// Says each piece in order through one stream, synthesizing the next while the current one plays.
 /// Starting another `say`, or `stop`, cuts this one off.
 fn say(tts: &Tts, speech: &[Speech]) -> Result<()> {
     fs::create_dir_all(state_dir())?;
@@ -272,12 +277,29 @@ fn say(tts: &Tts, speech: &[Speech]) -> Result<()> {
                 }
             }
         });
-        for pcm in rx {
-            if !current() {
-                break;
+        let rx = rx;
+        // Opened before the first clip exists, so waking the output device overlaps synthesis.
+        let mut stream = Stream::open()?;
+        let mut first = true;
+        loop {
+            let pcm = match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(pcm) => pcm?,
+                Err(RecvTimeoutError::Timeout) if current() => {
+                    stream.fill()?;
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if first && !stream.pad_to(tts.warm_up.unwrap_or(DEFAULT_WARM_UP), &current)? {
+                return Ok(());
             }
-            play_until(&pcm?, current)?;
+            first = false;
+            if !stream.play(&pcm, &current)? {
+                return Ok(());
+            }
         }
+        stream.finish(&current);
         Ok(())
     });
     if current() {
