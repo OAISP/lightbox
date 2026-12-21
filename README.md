@@ -15,6 +15,7 @@ A native terminal pane for reviewing what coding agents produce: images, animate
 
 - **Zero effort for the agent.** It writes ordinary markdown in its reply; a hook picks it up when the turn ends.
 - **Real review, not just display.** Swipe and pixel-diff comparisons, audio waveforms with playback, a video filmstrip, notes on every item, and sets you can step through. Approve, reject or comment, and the agent gets your feedback on its next turn.
+- **Agents can talk.** Text in `<speak>…</speak>` is read aloud through any OpenAI-compatible speech endpoint.
 - **Native everywhere.** Kitty, iTerm2 and Sixel graphics, with Unicode half-blocks wherever those aren't supported. Linux, macOS, Windows and WSL.
 
 ## Install
@@ -76,6 +77,7 @@ lightbox compare before.png after.png
 lightbox audio out.wav --at 0:04
 lightbox gallery 'shots/*.png'
 lightbox parse < reply.md
+lightbox speak "Build is green"
 ```
 
 Items queued together form a **set**. The pane opens a set at its first item, and `n`/`p` step through it.
@@ -83,6 +85,22 @@ Items queued together form a **set**. The pane opens a set at its first item, an
 ### Feedback
 
 In the pane, `a` approves an item, `x` rejects it and `c` adds a comment. Claude Code and pi add your feedback to the agent's next turn automatically. Codex agents read it with `lightbox feedback`.
+
+### Speech
+
+Agents can say things aloud: text in a reply's `<speak>…</speak>` (optionally `<speak voice="name">`) is read out when the turn ends. Speech uses any server that implements OpenAI's `/v1/audio/speech`, hosted or local (such as Kokoro-FastAPI). Configure it in `~/.config/lightbox/config.toml` (`%APPDATA%\lightbox\config.toml` on Windows):
+
+```toml
+[tts]
+endpoint = "http://localhost:8880/v1"
+model = "kokoro"
+voice = "af_heart"
+# api_key = "…"                    # or read from api_key_env, default OPENAI_API_KEY
+# instructions = "Calm and brief"  # for models that take a style prompt
+# speed = 1.0
+```
+
+Then run `lightbox setup` again so agents learn the tag; setup only teaches it once speech is configured. Speech plays in the background, without the pane. A new reply cuts off the previous one, `lightbox speak --stop` silences it, and `lightbox doctor` shows the last background error.
 
 ## The pane
 
@@ -112,6 +130,8 @@ Everywhere: `n`/`p` next/previous, `a`/`x`/`c` approve/reject/comment, `tab` lis
 |---|---|
 | `LIGHTBOX_PROTOCOL` | Force `kitty`, `iterm2`, `sixel` or `halfblocks` instead of querying the terminal |
 | `LIGHTBOX_AUTOSPLIT=0` | Never split the terminal; run `lightbox pane` yourself |
+| `LIGHTBOX_TTS=off` | Don't speak |
+| `LIGHTBOX_CONFIG` | Config file path instead of the default above |
 | `LIGHTBOX_HOME` | State directory (default: `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox`, `%LOCALAPPDATA%\lightbox`) |
 
 ## Notes

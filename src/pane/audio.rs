@@ -49,16 +49,25 @@ pub fn decode(path: &Path) -> Result<Pcm> {
     decode_symphonia(path).or_else(|e| if which("ffmpeg").is_some() { decode_ffmpeg(path) } else { Err(e) })
 }
 
+/// Decodes audio held in memory, such as a speech endpoint's response; `ext` hints the format.
+pub fn decode_bytes(bytes: Vec<u8>, ext: &str) -> Result<Pcm> {
+    decode_source(Box::new(std::io::Cursor::new(bytes)), Some(ext))
+}
+
 fn decode_symphonia(path: &Path) -> Result<Pcm> {
+    decode_source(Box::new(std::fs::File::open(path)?), path.extension().and_then(|e| e.to_str()))
+}
+
+fn decode_source(source: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>) -> Result<Pcm> {
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::errors::Error;
     use symphonia::core::formats::TrackType;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::io::MediaSourceStream;
 
-    let mss = MediaSourceStream::new(Box::new(std::fs::File::open(path)?), Default::default());
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
     let mut format = symphonia::default::get_probe().probe(&hint, mss, Default::default(), Default::default())?;
@@ -106,6 +115,17 @@ pub fn decode_ffmpeg(path: &Path) -> Result<Pcm> {
 }
 
 // ── playback ────────────────────────────────────────────────────────────────
+
+/// Plays `pcm` to the end, or until `keep_going` returns false.
+pub fn play_until(pcm: &Pcm, keep_going: impl Fn() -> bool) -> Result<()> {
+    let mut out = backend::Output::start(pcm, 0)?;
+    // A stalled output device must not hold the process forever.
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(pcm.duration() + 10.0);
+    while !out.finished() && keep_going() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
 
 /// Position is tracked by wall clock; pause and seek restart output at an offset,
 /// which keeps every backend down to "play these samples from here, or stop".
@@ -243,6 +263,11 @@ mod backend {
             });
             Ok(Self(child))
         }
+
+        /// The player exits once it has played everything written to it.
+        pub fn finished(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(Some(_)))
+        }
     }
 
     impl Drop for Output {
@@ -278,6 +303,10 @@ mod backend {
             let rate = NonZero::new(pcm.rate).context("zero sample rate")?;
             player.append(SamplesBuffer::new(channels, rate, pcm.samples[from.min(pcm.samples.len())..].to_vec()));
             Ok(Self { player, _sink: sink })
+        }
+
+        pub fn finished(&mut self) -> bool {
+            self.player.empty()
         }
     }
 

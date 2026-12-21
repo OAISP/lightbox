@@ -6,6 +6,7 @@ mod visual;
 
 #[cfg(target_os = "linux")]
 pub use audio::linux_player;
+pub use audio::{Pcm, decode_bytes, play_until};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

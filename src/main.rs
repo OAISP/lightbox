@@ -6,6 +6,7 @@ mod launch;
 mod pane;
 mod queue;
 mod setup;
+mod speak;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,22 @@ enum Cmd {
     Doctor,
     /// Print the user's review feedback the agent hasn't seen yet.
     Feedback,
+    /// Say text aloud through the speech endpoint in config.toml; reads stdin without TEXT
+    Speak {
+        text: Option<String>,
+        /// Voice for this text instead of the configured one
+        #[arg(long)]
+        voice: Option<String>,
+        /// Say only the <speak> blocks of an agent reply
+        #[arg(long)]
+        reply: bool,
+        /// Stop speaking
+        #[arg(long, conflicts_with_all = ["text", "voice", "reply"])]
+        stop: bool,
+        /// Record errors for `doctor` instead of printing them
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// Empty the queue.
     Clear,
 }
@@ -135,6 +152,10 @@ fn main() -> Result<()> {
             let items = item::parse_markup(&text, &cwd, "parse");
             if print {
                 println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(());
+            }
+            let spoke = speak::reply_in_background(&text);
+            if items.is_empty() && spoke {
                 Ok(())
             } else if items.is_empty() {
                 bail!("no media found: expected a ```review block or ![label](path) to an existing file")
@@ -145,7 +166,7 @@ fn main() -> Result<()> {
         }
         Cmd::Hook { host, payload } => {
             // Hooks must never fail the host's turn, so errors are reported and swallowed.
-            let items = match host.as_str() {
+            let reply = match host.as_str() {
                 "prompt" => {
                     if let Ok(cwd) = hook::prompt() {
                         let project = item::project_root(&cwd);
@@ -154,13 +175,15 @@ fn main() -> Result<()> {
                     }
                     return Ok(());
                 }
-                "claude" | "pi" => hook::stdin(&host),
+                "claude" | "pi" => hook::stdin(),
                 "codex" => hook::codex(payload.as_deref().unwrap_or("{}")),
                 other => bail!("unknown host {other}; expected claude, codex, pi or prompt"),
             };
-            match items {
-                // Replies can quote examples or mention files that don't exist; only real media is shown.
-                Ok((mut items, cwd)) => {
+            match reply {
+                Ok((text, cwd)) => {
+                    speak::reply_in_background(&text);
+                    // Replies can quote examples or mention files that don't exist; only real media is shown.
+                    let mut items = item::parse_markup(&text, &cwd, &host);
                     items.retain(|it| it.paths.iter().all(|p| p.is_file()));
                     deliver(&items, &item::project_root(&cwd), false)
                 }
@@ -186,6 +209,26 @@ fn main() -> Result<()> {
         Cmd::Feedback => {
             print_feedback(&project, true);
             Ok(())
+        }
+        Cmd::Speak { stop: true, .. } => {
+            speak::stop();
+            Ok(())
+        }
+        Cmd::Speak { text, voice, reply, background, .. } => {
+            let text = match text {
+                Some(t) => t,
+                None => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+            let result = speak::run(&text, voice, reply);
+            if background {
+                speak::record(&result);
+                return Ok(());
+            }
+            result
         }
         Cmd::Clear => queue::clear(),
     }
