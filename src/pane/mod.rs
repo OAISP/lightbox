@@ -4,6 +4,9 @@ mod audio;
 mod video;
 mod visual;
 
+#[cfg(target_os = "linux")]
+pub use audio::linux_player;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -21,6 +24,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{FilterType, Resize, StatefulImage};
 
+use crate::feedback::{self, Feedback, Verdict};
 use crate::item::{Item, Kind};
 use crate::launch::open_external;
 use crate::queue;
@@ -110,22 +114,33 @@ struct App {
     needs_clear: bool,
     /// Cursor while the list is open.
     list: Option<usize>,
+    /// Comment being typed.
+    input: Option<String>,
+    reviews: Vec<Feedback>,
+    /// The agent's terminal session; the pane closes when it ends.
+    watch: Option<u32>,
+    quit_by_user: bool,
 }
 
-pub fn run(scope: queue::Scope) -> Result<()> {
+pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-    if let Some(p) = std::env::var("LIGHTBOX_PROTOCOL").ok().and_then(|p| parse_protocol(&p)) {
-        picker.set_protocol_type(p);
-    }
-    write_status(&picker, &scope);
+    // Claim and draw the pane before detection, which waits up to 2 s where the terminal doesn't answer.
+    queue::touch_heartbeat(&scope);
     queue::compact();
     let (reader, mut items) = queue::Reader::open();
     items.retain(|it| scope.includes(it));
     items.drain(..items.len().saturating_sub(BACKLOG));
+    let reviews = match &scope {
+        queue::Scope::Project(p) => feedback::all(p),
+        queue::Scope::All => Vec::new(),
+    };
     let mut app = App {
-        picker,
+        picker: Picker::halfblocks(),
         scope,
+        input: None,
+        reviews,
+        watch,
+        quit_by_user: false,
         help: false,
         reader,
         sel: 0,
@@ -140,10 +155,25 @@ pub fn run(scope: queue::Scope) -> Result<()> {
     if let Some(last) = app.items.len().checked_sub(1) {
         app.select(app.set_range(last).start);
     }
+    terminal.draw(|f| app.draw(f))?;
+    app.picker = detect_graphics();
+    write_status(&app.picker, &app.scope);
     let result = app.run(&mut terminal);
     queue::clear_heartbeat(&app.scope);
+    // Remembered so the next prompt doesn't reopen a pane the user closed, until new media arrives.
+    if app.quit_by_user && matches!(app.scope, queue::Scope::Project(_)) {
+        let _ = std::fs::write(app.scope.file("closed"), queue::now_millis().to_string());
+    }
     ratatui::restore();
     result
+}
+
+fn detect_graphics() -> Picker {
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    if let Some(p) = std::env::var("LIGHTBOX_PROTOCOL").ok().and_then(|p| parse_protocol(&p)) {
+        picker.set_protocol_type(p);
+    }
+    picker
 }
 
 /// Set by SIGTERM so a killed pane restores the screen and exits 0;
@@ -197,6 +227,9 @@ impl App {
                 return Ok(());
             }
             if last_beat.elapsed() >= Duration::from_secs(1) {
+                if self.watch.is_some_and(|pid| !crate::launch::process_alive(pid)) {
+                    return Ok(());
+                }
                 queue::touch_heartbeat(&self.scope);
                 last_beat = Instant::now();
             }
@@ -227,6 +260,7 @@ impl App {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
                         if !self.on_key(k.code, k.modifiers) {
+                            self.quit_by_user = true;
                             return Ok(());
                         }
                         dirty = true;
@@ -311,6 +345,26 @@ impl App {
 
     /// Returns false to quit.
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        if let Some(text) = &mut self.input {
+            match code {
+                KeyCode::Enter => {
+                    let text = std::mem::take(text);
+                    self.input = None;
+                    if !text.trim().is_empty() {
+                        self.review(Verdict::Comment, Some(text.trim().to_string()));
+                    }
+                }
+                KeyCode::Esc => self.input = None,
+                KeyCode::Char('c') if ctrl => self.input = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(ch) => text.push(ch),
+                _ => {}
+            }
+            return true;
+        }
         if std::mem::take(&mut self.help) {
             self.needs_clear = true;
             return code != KeyCode::Char('q');
@@ -331,7 +385,10 @@ impl App {
                 self.help = true;
                 self.needs_clear = true;
             }
-            KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Char('c') if ctrl => return false,
+            KeyCode::Char('a') => self.review(Verdict::Approved, None),
+            KeyCode::Char('x') => self.review(Verdict::Rejected, None),
+            KeyCode::Char('c') if !self.items.is_empty() => self.input = Some(String::new()),
             KeyCode::Char('n') | KeyCode::PageDown | KeyCode::Char('J') => self.goto((self.sel + 1).min(last)),
             KeyCode::Char('p') | KeyCode::PageUp | KeyCode::Char('K') => self.goto(self.sel.saturating_sub(1)),
             KeyCode::Char('g') => self.goto(0),
@@ -401,6 +458,39 @@ impl App {
             Slot::Ready(v) => Some(v.path().to_path_buf()),
             _ => self.items.get(self.sel).and_then(|i| i.paths.first().cloned()),
         }
+    }
+
+    fn review(&mut self, verdict: Verdict, comment: Option<String>) {
+        let Some(it) = self.items.get(self.sel) else { return };
+        let fb = Feedback::new(it, verdict, comment);
+        match feedback::record(&it.project, &fb) {
+            Ok(()) => {
+                let what = match verdict {
+                    Verdict::Approved => "approved",
+                    Verdict::Rejected => "rejected",
+                    Verdict::Comment => "comment saved",
+                };
+                self.reviews.push(fb);
+                self.flash(format!("{what} · the agent sees it on its next turn"));
+            }
+            Err(e) => self.flash(format!("couldn't save feedback: {e}")),
+        }
+    }
+
+    /// The latest verdict on an item, then a pencil if it has comments.
+    fn marks(&self, it: &Item) -> String {
+        let mine = || self.reviews.iter().filter(|r| r.is_for(it));
+        let verdict = mine().rfind(|r| r.verdict != Verdict::Comment).map(|r| r.verdict);
+        let mut out = String::new();
+        match verdict {
+            Some(Verdict::Approved) => out.push('✓'),
+            Some(Verdict::Rejected) => out.push('✗'),
+            _ => {}
+        }
+        if mine().any(|r| r.comment.is_some()) {
+            out.push('✎');
+        }
+        out
     }
 
     fn flash(&mut self, msg: String) {
@@ -489,6 +579,8 @@ impl App {
                 ("G", "jump to the newest set and follow new media"),
                 ("g", "first item"),
                 ("f", "toggle following new media"),
+                ("a / x", "approve / reject; the agent sees it on its next turn"),
+                ("c", "comment for the agent"),
                 ("o", "open in the system viewer"),
                 ("y", "copy the file path"),
                 ("r", "reload this item"),
@@ -528,6 +620,10 @@ impl App {
                 Span::raw(format!("{:<8}", format!("{:?}", it.kind).to_lowercase())).fg(ACCENT),
                 Span::raw(it.label()),
             ];
+            let marks = self.marks(it);
+            if !marks.is_empty() {
+                spans.push(Span::raw(format!(" {marks}")).fg(Color::Yellow));
+            }
             if let Some(note) = it.note.as_deref().and_then(|n| n.lines().next()) {
                 spans.push(Span::raw(format!("  {note}")).fg(DIM));
             }
@@ -549,7 +645,11 @@ impl App {
             spans.push(Span::raw(format!("{}/{} ", self.sel + 1, self.items.len())).fg(DIM));
             spans.push(Span::raw(format!("{:?} ", it.kind).to_lowercase()).fg(ACCENT));
             let used: usize = spans.iter().map(|s| s.width()).sum();
-            spans.push(Span::raw(truncate(&it.label(), (width as usize).saturating_sub(used + 12))).bold());
+            spans.push(Span::raw(truncate(&it.label(), (width as usize).saturating_sub(used + 14))).bold());
+            let marks = self.marks(it);
+            if !marks.is_empty() {
+                spans.push(Span::raw(format!(" {marks}")).fg(Color::Yellow));
+            }
         }
         if self.unseen > 0 {
             spans.push(Span::raw(format!("  ● {} new · G", self.unseen)).bold().fg(Color::Yellow));
@@ -560,6 +660,13 @@ impl App {
     }
 
     fn footer(&self) -> Line<'static> {
+        if let Some(text) = &self.input {
+            return Line::from(vec![
+                Span::raw(" comment: ").fg(ACCENT),
+                Span::raw(format!("{text}▏")),
+                Span::raw("  enter send · esc cancel").fg(DIM),
+            ]);
+        }
         if let Some((msg, _)) = &self.flash {
             return Line::from(format!(" {msg}")).fg(Color::Green);
         }
@@ -570,7 +677,7 @@ impl App {
                 Slot::Ready(v) => v.keys(),
                 _ => vec![],
             };
-            keys.extend([("n/p", "item"), ("tab", "list"), ("?", "help")]);
+            keys.extend([("n/p", "item"), ("a/x/c", "review"), ("tab", "list"), ("?", "help")]);
             keys
         };
         let mut spans = vec![Span::raw(" ")];
@@ -590,7 +697,7 @@ fn empty_text() -> String {
         "        lightbox compare before.png after.png",
         "reply   ![label](out.wav)  or a ```review block",
         "",
-        "`lightbox setup` prints the Claude Code / Codex wiring.",
+        "`lightbox setup` connects Claude Code, Codex and pi.",
     ]
     .join("\n")
 }
@@ -608,8 +715,7 @@ fn ago(batch_ms: u64) -> String {
     if batch_ms == 0 {
         return "earlier".into();
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    match now.saturating_sub(batch_ms) / 1000 {
+    match queue::now_millis().saturating_sub(batch_ms) / 1000 {
         s if s < 60 => "just now".into(),
         s if s < 3600 => format!("{}m ago", s / 60),
         s if s < 86400 => format!("{}h ago", s / 3600),

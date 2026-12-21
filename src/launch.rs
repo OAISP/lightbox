@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-use crate::queue::{Scope, pane_alive};
+use crate::queue::{self, Scope, pane_alive};
 
 pub enum PaneState {
     Running,
     Opened(&'static str),
+    Deferred,
     Manual,
 }
 
@@ -18,20 +19,98 @@ impl PaneState {
         match self {
             PaneState::Running => "pane".into(),
             PaneState::Opened(how) => format!("new pane ({how})"),
+            PaneState::Deferred => "the pane opens with the user's next prompt".into(),
             PaneState::Manual => "no pane open; the user can run `lightbox pane` in another tab".into(),
         }
     }
 }
 
-/// Makes sure a pane is showing `project`'s items, splitting the current terminal when it can.
-pub fn ensure_pane(project: &Path) -> PaneState {
+/// What asks for a pane, which decides whether splitting is safe in terminals that cannot target a tab.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Trigger {
+    /// Media arrived: the user may be looking at another tab by now.
+    Media,
+    /// The user just submitted a prompt, so the agent's tab is focused.
+    Prompt,
+    /// The user ran `lightbox open`.
+    User,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Terminal {
+    Tmux,
+    Zellij,
+    WezTerm,
+    Kitty,
+    ITerm2,
+    Windows,
+}
+
+impl Terminal {
+    pub fn detect() -> Option<Self> {
+        let set = |k: &str| var_os(k).is_some_and(|v| !v.is_empty());
+        [
+            (set("TMUX"), Terminal::Tmux),
+            (set("ZELLIJ"), Terminal::Zellij),
+            (set("WEZTERM_PANE"), Terminal::WezTerm),
+            (set("KITTY_WINDOW_ID"), Terminal::Kitty),
+            (var_os("TERM_PROGRAM").is_some_and(|v| v == "iTerm.app"), Terminal::ITerm2),
+            (set("WT_SESSION"), Terminal::Windows),
+        ]
+        .into_iter()
+        .find_map(|(on, t)| on.then_some(t))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Terminal::Tmux => "tmux",
+            Terminal::Zellij => "zellij",
+            Terminal::WezTerm => "wezterm",
+            Terminal::Kitty => "kitty",
+            Terminal::ITerm2 => "iTerm2",
+            Terminal::Windows => "windows terminal",
+        }
+    }
+
+    /// Whether a split can name the agent's own pane; otherwise it lands in the focused tab.
+    pub fn targets_agent_pane(self) -> bool {
+        !matches!(self, Terminal::Zellij | Terminal::Windows)
+    }
+}
+
+/// Makes sure a pane is showing `project`'s items, splitting the current terminal when that is safe.
+pub fn ensure_pane(project: &Path, trigger: Trigger) -> PaneState {
     if pane_alive(project) {
         return PaneState::Running;
     }
-    if var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "0") || recently_attempted(project) {
+    if var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "0") {
         return PaneState::Manual;
     }
-    split(project).map_or(PaneState::Manual, PaneState::Opened)
+    let Some(term) = Terminal::detect() else { return PaneState::Manual };
+    match (trigger, term.targets_agent_pane()) {
+        (Trigger::Prompt, true) => return PaneState::Manual,
+        (Trigger::Prompt, false) if !wants_pane_on_prompt(project) => return PaneState::Manual,
+        // In a project that has used lightbox, wait for the prompt rather than split whichever tab is focused.
+        (Trigger::Media, false) if used_before(project) => return PaneState::Deferred,
+        _ => {}
+    }
+    if recently_attempted(project) {
+        return PaneState::Manual;
+    }
+    split(term, project).map_or(PaneState::Manual, |()| PaneState::Opened(term.name()))
+}
+
+fn used_before(project: &Path) -> bool {
+    Scope::Project(project.to_path_buf()).file("json").exists()
+}
+
+/// Used here before, and not closed by the user after the newest media.
+fn wants_pane_on_prompt(project: &Path) -> bool {
+    let closed_at: u64 = std::fs::read_to_string(Scope::Project(project.to_path_buf()).file("closed"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    used_before(project) && queue::newest_batch(project).is_some_and(|b| b > closed_at)
 }
 
 /// Debounces auto-split so back-to-back producers don't open several panes before the first heartbeat.
@@ -47,64 +126,122 @@ fn recently_attempted(project: &Path) -> bool {
     recent
 }
 
-fn split(project: &Path) -> Option<&'static str> {
+fn split(term: Terminal, project: &Path) -> Option<()> {
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
-    let project = project.to_string_lossy().into_owned();
+    let mut pane = vec![exe, "pane".into(), "--project".into(), project.to_string_lossy().into_owned()];
+    if let Some(sid) = terminal_session() {
+        pane.extend(["--watch".into(), sid.to_string()]);
+    }
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
     // Multiplexers and terminals keep a pane whose command exits non-zero ("press Enter to restart"),
     // so the pane always runs behind a wrapper that reports success.
-    let with_pane = |prefix: &[&str]| -> Vec<String> {
-        let wrapped = ["sh", "-c", "\"$0\" pane --project \"$1\" || :", &exe, &project];
-        prefix.iter().chain(&wrapped).map(|s| s.to_string()).collect()
+    let wrapped = |prefix: &[String]| -> Vec<String> {
+        let sh = ["sh", "-c", "\"$0\" \"$@\" || :"].map(String::from);
+        prefix.iter().cloned().chain(sh).chain(pane.iter().cloned()).collect()
     };
-    let attempts = [
-        ("tmux", var_os("TMUX").is_some(), with_pane(&["tmux", "split-window", "-h", "-d", "-l", "45%"])),
-        (
-            "zellij",
-            var_os("ZELLIJ").is_some(),
-            with_pane(&["zellij", "run", "--close-on-exit", "--direction", "right", "--"]),
-        ),
-        (
-            "wezterm",
-            var_os("WEZTERM_PANE").is_some(),
-            with_pane(&["wezterm", "cli", "split-pane", "--right", "--percent", "45", "--"]),
-        ),
-        (
-            "kitty",
-            var_os("KITTY_WINDOW_ID").is_some(),
-            with_pane(&["kitten", "@", "launch", "--location=vsplit", "--keep-focus"]),
-        ),
-        ("windows terminal", var_os("WT_SESSION").is_some(), wt_args(&exe, &project)),
-    ];
-    for (name, applies, args) in attempts {
-        if applies && run_quiet(&args) {
-            return Some(name);
+    let args: Vec<String> = match term {
+        Terminal::Tmux => {
+            let mut a = strings(&["tmux", "split-window", "-h", "-d", "-l", "45%"]);
+            if var_os("TMUX_PANE").is_some() {
+                a.extend(["-t".into(), env("TMUX_PANE")]);
+            }
+            wrapped(&a)
         }
-    }
-    if var_os("TERM_PROGRAM").is_some_and(|v| v == "iTerm.app") {
-        let script = format!(
-            "tell application \"iTerm2\" to tell current session of current window to split vertically with default profile command \"{exe} pane --project '{project}'\""
-        );
-        if run_quiet(&["osascript".into(), "-e".into(), script]) {
-            return Some("iTerm2");
+        Terminal::Zellij => wrapped(&strings(&["zellij", "run", "--close-on-exit", "--direction", "right", "--"])),
+        Terminal::WezTerm => {
+            let pane_id = env("WEZTERM_PANE");
+            wrapped(&strings(&[
+                "wezterm",
+                "cli",
+                "split-pane",
+                "--right",
+                "--percent",
+                "45",
+                "--pane-id",
+                &pane_id,
+                "--",
+            ]))
         }
-    }
-    None
+        Terminal::Kitty => {
+            let next_to = format!("--next-to=id:{}", env("KITTY_WINDOW_ID"));
+            wrapped(&strings(&["kitten", "@", "launch", "--location=vsplit", "--keep-focus", &next_to]))
+        }
+        Terminal::Windows => wt_args(&pane, project),
+        Terminal::ITerm2 => vec!["osascript".into(), "-e".into(), iterm_script(&pane)],
+    };
+    run_quiet(&args).then_some(())
 }
 
-fn wt_args(exe: &str, project: &str) -> Vec<String> {
-    let mut args: Vec<String> = ["wt.exe", "-w", "0", "sp", "-V", "-s", "0.45"].map(String::from).into();
+fn strings(s: &[&str]) -> Vec<String> {
+    s.iter().map(|s| s.to_string()).collect()
+}
+
+fn wt_args(pane: &[String], project: &Path) -> Vec<String> {
+    let mut args = strings(&["wt.exe", "-w", "0", "sp", "-V", "-s", "0.45"]);
     if is_wsl() {
         // wsl.exe hands everything after `--` to the login shell, so `|| true` keeps the exit code 0.
         // (A `;` would be taken by wt.exe as its own command separator.)
         let distro = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
-        args.extend(["wsl.exe".into(), "-d".into(), distro, "--cd".into(), project.into(), "--".into()]);
-        args.extend([exe.to_string(), "pane".into(), "--project".into(), project.into(), "||".into(), "true".into()]);
+        args.extend(["wsl.exe".into(), "-d".into(), distro, "--cd".into(), project.to_string_lossy().into_owned()]);
+        args.push("--".into());
+        args.extend(pane.iter().cloned());
+        args.extend(["||".into(), "true".into()]);
     } else {
-        args.extend([exe.to_string(), "pane".into(), "--project".into(), project.into()]);
+        args.extend(pane.iter().cloned());
     }
     // Hand focus back to the agent's pane.
-    args.extend([";", "mf", "left"].map(String::from));
+    args.extend(strings(&[";", "mf", "left"]));
     args
+}
+
+/// Splits the agent's own session, found by the id iTerm2 exports to it, rather than the focused one.
+fn iterm_script(pane: &[String]) -> String {
+    let command: Vec<String> = pane.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+    let command = command.join(" ").replace('\\', "\\\\").replace('"', "\\\"");
+    let session = std::env::var("ITERM_SESSION_ID").unwrap_or_default();
+    let uuid = session.rsplit(':').next().unwrap_or_default();
+    format!(
+        r#"tell application "iTerm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if id of s is "{uuid}" then
+          tell s to split vertically with default profile command "{command}"
+          return
+        end if
+      end repeat
+    end repeat
+  end repeat
+  tell current session of current window to split vertically with default profile command "{command}"
+end tell"#
+    )
+}
+
+/// The session leader of the controlling terminal: the shell in the agent's tab or pane.
+#[cfg(unix)]
+fn terminal_session() -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let tty = std::fs::File::open("/dev/tty").ok()?;
+    // SAFETY: tcgetsid only reads the descriptor, which `tty` keeps open.
+    let sid = unsafe { libc::tcgetsid(tty.as_raw_fd()) };
+    u32::try_from(sid).ok().filter(|&s| s > 1)
+}
+
+#[cfg(not(unix))]
+fn terminal_session() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 checks existence without delivering anything.
+    let ok = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    ok || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub fn process_alive(_pid: u32) -> bool {
+    true
 }
 
 fn run_quiet(args: &[String]) -> bool {

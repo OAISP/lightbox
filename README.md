@@ -1,6 +1,6 @@
 # lightbox
 
-A native terminal pane for reviewing what coding agents produce: images, animated GIFs, before/after comparisons, galleries, audio and video. Works with Claude Code, Codex and anything that can run a command, in any terminal, with no browser and no server.
+A native terminal pane for reviewing what coding agents produce: images, animated GIFs, before/after comparisons, galleries, audio and video. Works with Claude Code, Codex, pi and anything that can run a command, in any terminal, with no browser and no server.
 
 ```
 ┌─ claude / codex ───────────────┬─ lightbox ───────────────────────┐
@@ -14,7 +14,7 @@ A native terminal pane for reviewing what coding agents produce: images, animate
 ```
 
 - **Zero effort for the agent.** It writes ordinary markdown in its reply; a hook picks it up when the turn ends.
-- **Real review, not just display.** Swipe and pixel-diff comparisons, audio waveforms with playback, a video filmstrip, notes on every item, and sets you can step through.
+- **Real review, not just display.** Swipe and pixel-diff comparisons, audio waveforms with playback, a video filmstrip, notes on every item, and sets you can step through. Approve, reject or comment, and the agent gets your feedback on its next turn.
 - **Native everywhere.** Kitty, iTerm2 and Sixel graphics, with Unicode half-blocks wherever those aren't supported. Linux, macOS, Windows and WSL.
 
 ## Install
@@ -29,21 +29,19 @@ Video, and audio formats that the built-in decoder doesn't read (such as Opus), 
 
 ## Setup
 
-`lightbox setup` prints everything below with the binary's absolute path filled in.
-
-**Claude Code**: add a Stop hook to `~/.claude/settings.json`:
-
-```json
-{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "lightbox hook claude" } ] } ] } }
+```sh
+lightbox setup
 ```
 
-**Codex**: in `~/.codex/config.toml`:
+Setup finds Claude Code, Codex and pi, shows what it will change, and asks first:
 
-```toml
-notify = ["lightbox", "hook", "codex"]
-```
+| Agent | What setup adds |
+|---|---|
+| Claude Code | `Stop` and `UserPromptSubmit` hooks in `settings.json`; instructions in `CLAUDE.md` |
+| Codex | `notify` in `config.toml` (left alone if another program already uses it; Codex allows one); instructions in `AGENTS.md` |
+| pi | the [lightbox extension](integrations/pi/lightbox.ts) in `extensions/`; instructions in `AGENTS.md` |
 
-Then add the agent instructions that `lightbox setup` prints to `CLAUDE.md` or `AGENTS.md`.
+Re-running changes nothing. Originals are kept as `*.lightbox-backup`. `lightbox setup --uninstall` removes everything setup added, and `lightbox setup --print` shows the manual steps instead. `lightbox doctor` checks the setup, ffmpeg, audio playback and terminal support.
 
 ## Usage
 
@@ -82,11 +80,21 @@ lightbox parse < reply.md
 
 Items queued together form a **set**. The pane opens a set at its first item, and `n`/`p` step through it.
 
+### Feedback
+
+In the pane, `a` approves an item, `x` rejects it and `c` adds a comment. Claude Code and pi add your feedback to the agent's next turn automatically. Codex agents read it with `lightbox feedback`.
+
 ## The pane
 
-The pane opens automatically by splitting the current terminal in tmux, zellij, WezTerm, kitty (with remote control enabled), Windows Terminal and iTerm2. Anywhere else, run `lightbox pane` in a second tab.
+The pane opens by splitting the agent's own terminal pane, even if you have switched to another tab:
 
-Each project gets its own pane: a project is the enclosing git repository, so concurrent agent sessions don't mix their media. `lightbox pane --all` shows every project.
+| Terminal | When the pane opens |
+|---|---|
+| tmux, WezTerm, iTerm2, kitty (remote control on) | When media arrives, beside the agent |
+| Windows Terminal, zellij | These can only split the focused tab, so after a project's first media the pane opens when you next submit a prompt (Claude Code, pi) |
+| Anything else | Run `lightbox pane` in a second tab |
+
+Each project gets its own pane: a project is the enclosing git repository, so concurrent agent sessions don't mix their media. `lightbox pane --all` shows every project. A pane closes when its agent's terminal session ends. `q` closes it until new media arrives, and `lightbox open` reopens it.
 
 | View | Keys |
 |---|---|
@@ -96,7 +104,7 @@ Each project gets its own pane: a project is the enclosing git repository, so co
 | Audio | `space` play/pause, `←` `→` seek, `0` restart |
 | Video | `space` play/pause, `←` `→` seek, `[` `]` filmstrip frames |
 
-Everywhere: `n`/`p` next/previous, `tab` list of all items, `G` newest set, `o` open in the system viewer, `y` copy path, `?` help, `q` quit. `Esc` only backs out of the list, help or a gallery's full view; it never closes the pane.
+Everywhere: `n`/`p` next/previous, `a`/`x`/`c` approve/reject/comment, `tab` list of all items, `G` newest set, `o` open in the system viewer, `y` copy path, `?` help, `q` quit. `Esc` only backs out of the list, help or a gallery's full view; it never closes the pane.
 
 ## Configuration
 
@@ -106,13 +114,10 @@ Everywhere: `n`/`p` next/previous, `tab` list of all items, `G` newest set, `o` 
 | `LIGHTBOX_AUTOSPLIT=0` | Never split the terminal; run `lightbox pane` yourself |
 | `LIGHTBOX_HOME` | State directory (default: `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox`, `%LOCALAPPDATA%\lightbox`) |
 
-`lightbox status` shows whether this project's pane is running and which graphics protocol it detected.
-
 ## Notes
 
 - **Audio** is decoded in pure Rust. macOS and Windows play it through rodio. Linux pipes it to `pw-play`, `paplay`, `aplay` or `ffplay`, so builds need no ALSA headers and WSLg works.
 - **Over SSH**, images and video work. Audio plays on the remote machine; no terminal protocol carries sound.
-- **Windows Terminal** opens the split in whichever tab is focused, because `wt.exe` can't target a specific tab.
 
 ## Development
 

@@ -69,7 +69,7 @@ impl Scope {
 /// Queues items from `project` as one batch.
 pub fn push(items: &[Item], project: &Path) -> Result<()> {
     fs::create_dir_all(state_dir())?;
-    let batch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64;
+    let batch = now_millis();
     let mut buf = String::new();
     for it in items {
         buf.push_str(&serde_json::to_string(&Item { batch, project: project.to_path_buf(), ..it.clone() })?);
@@ -78,6 +78,20 @@ pub fn push(items: &[Item], project: &Path) -> Result<()> {
     // One write call per batch keeps concurrent producers from interleaving lines.
     OpenOptions::new().create(true).append(true).open(queue_path())?.write_all(buf.as_bytes())?;
     Ok(())
+}
+
+/// The batch of `project`'s newest item, if it has any.
+pub fn newest_batch(project: &Path) -> Option<u64> {
+    let text = fs::read_to_string(queue_path()).ok()?;
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Item>(l).ok())
+        .filter(|it| it.project == project)
+        .map(|it| it.batch)
+        .max()
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 pub fn clear() -> Result<()> {

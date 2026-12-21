@@ -1,8 +1,11 @@
+mod doctor;
+mod feedback;
 mod hook;
 mod item;
 mod launch;
 mod pane;
 mod queue;
+mod setup;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -30,6 +33,9 @@ enum Cmd {
         /// Show items from every project.
         #[arg(long, conflicts_with = "project")]
         all: bool,
+        /// Exit when this process (the agent's terminal session) ends.
+        #[arg(long, hide = true)]
+        watch: Option<u32>,
     },
     /// Show files as a set, one item each; kinds are inferred from extensions.
     Show(ShowArgs),
@@ -50,14 +56,28 @@ enum Cmd {
         #[arg(long)]
         print: bool,
     },
-    /// Host hook adapters: `claude` (Stop hook, stdin) or `codex` (notify, JSON argument).
+    /// Agent hooks: `claude` (Stop) and `pi` read a reply on stdin, `codex` (notify) takes it as an argument,
+    /// `prompt` runs as the user submits a prompt and prints their pending feedback.
+    #[command(hide = true)]
     Hook { host: String, payload: Option<String> },
-    /// Open a pane next to this terminal, if the terminal can split.
+    /// Open this project's pane next to the current terminal.
     Open,
-    /// Print setup snippets for Claude Code and Codex.
-    Setup,
-    /// Show whether this project's pane is running and what it detected.
-    Status,
+    /// Connect Claude Code, Codex and pi: hooks, the pi extension, and agent instructions.
+    Setup {
+        /// Remove everything setup added.
+        #[arg(long)]
+        uninstall: bool,
+        /// Apply without asking.
+        #[arg(short, long)]
+        yes: bool,
+        /// Print the manual steps instead of changing anything.
+        #[arg(long, conflicts_with_all = ["uninstall", "yes"])]
+        print: bool,
+    },
+    /// Check agents, media tools, terminal support and this project's pane.
+    Doctor,
+    /// Print the user's review feedback the agent hasn't seen yet.
+    Feedback,
     /// Empty the queue.
     Clear,
 }
@@ -77,13 +97,21 @@ struct ShowArgs {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Output piped into `head` or `grep -q` ends quietly instead of panicking. Not in the pane:
+    // its audio thread needs the write error when a player exits.
+    #[cfg(unix)]
+    if !matches!(cli.cmd, Cmd::Pane { .. }) {
+        // SAFETY: restoring the default disposition before any other thread exists.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let cwd = std::env::current_dir()?;
     let project = item::project_root(&cwd);
-    match Cli::parse().cmd {
-        Cmd::Pane { project: chosen, all } => {
+    match cli.cmd {
+        Cmd::Pane { project: chosen, all, watch } => {
             let scope = if all { queue::Scope::All } else { queue::Scope::Project(chosen.unwrap_or(project)) };
             // A pane that dies with an error leaves the terminal asking to restart it; say why, then exit cleanly.
-            if let Err(e) = pane::run(scope) {
+            if let Err(e) = pane::run(scope, watch) {
                 eprintln!("lightbox pane stopped: {e:#}\npress Enter to close");
                 let _ = std::io::stdin().read_line(&mut String::new());
             }
@@ -118,9 +146,17 @@ fn main() -> Result<()> {
         Cmd::Hook { host, payload } => {
             // Hooks must never fail the host's turn, so errors are reported and swallowed.
             let items = match host.as_str() {
-                "claude" => hook::claude(),
+                "prompt" => {
+                    if let Ok(cwd) = hook::prompt() {
+                        let project = item::project_root(&cwd);
+                        launch::ensure_pane(&project, launch::Trigger::Prompt);
+                        print_feedback(&project, false);
+                    }
+                    return Ok(());
+                }
+                "claude" | "pi" => hook::stdin(&host),
                 "codex" => hook::codex(payload.as_deref().unwrap_or("{}")),
-                other => bail!("unknown host {other}; expected claude or codex"),
+                other => bail!("unknown host {other}; expected claude, codex, pi or prompt"),
             };
             match items {
                 // Replies can quote examples or mention files that don't exist; only real media is shown.
@@ -135,22 +171,20 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Open => {
-            println!("{}", launch::ensure_pane(&project).describe());
+            println!("{}", launch::ensure_pane(&project, launch::Trigger::User).describe());
             Ok(())
         }
-        Cmd::Setup => {
-            print!("{}", setup_text());
+        Cmd::Setup { print: true, .. } => {
+            print!("{}", setup::print_text());
             Ok(())
         }
-        Cmd::Status => {
-            let scope = queue::Scope::Project(project.clone());
-            let detected = std::fs::read_to_string(scope.file("json")).unwrap_or_else(|_| "{}".into());
-            println!(
-                "project: {}\npane running: {}\ndetected: {detected}\nstate: {}",
-                project.display(),
-                queue::pane_alive(&project),
-                queue::state_dir().display()
-            );
+        Cmd::Setup { uninstall, yes, .. } => setup::run(uninstall, yes),
+        Cmd::Doctor => {
+            doctor::run(&project);
+            Ok(())
+        }
+        Cmd::Feedback => {
+            print_feedback(&project, true);
             Ok(())
         }
         Cmd::Clear => queue::clear(),
@@ -194,7 +228,7 @@ fn deliver(items: &[Item], project: &Path, verbose: bool) -> Result<()> {
         return Ok(());
     }
     queue::push(items, project)?;
-    let state = launch::ensure_pane(project);
+    let state = launch::ensure_pane(project, launch::Trigger::Media);
     if verbose {
         let n = items.len();
         println!("queued {n} item{} → {}", if n == 1 { "" } else { "s" }, state.describe());
@@ -214,31 +248,11 @@ fn hyperlink(p: &Path) -> String {
     format!("\x1b]8;;{url}\x1b\\{name}\x1b]8;;\x1b\\")
 }
 
-/// Instructions for agents, for CLAUDE.md / AGENTS.md.
-const AGENT_GUIDE: &str = r#"## Showing media (lightbox)
-To show the user images, GIFs, audio or video, put it in your reply; a review pane picks it up when the turn ends.
-- One file: `![label](path "what to notice")`
-- Several, presented as a set in this order: a fenced `review` block, one media line each, notes indented below it:
-  ```review
-  compare: before.png | after.png "Navbar fix"
-    Logo centred; check the right edge at 768px.
-  audio: out/tts.wav
-  video: demo.mp4 @ 0:04
-  gallery: shots/*.png
-  ```
-To show something mid-task, run `lightbox show <paths> --note "..."` or pipe a review block to `lightbox parse`.
-"#;
-
-fn setup_text() -> String {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "lightbox".into());
-    format!(
-        r#"# Claude Code: ~/.claude/settings.json
-{{ "hooks": {{ "Stop": [ {{ "hooks": [ {{ "type": "command", "command": "{exe} hook claude" }} ] }} ] }} }}
-
-# Codex: ~/.codex/config.toml
-notify = ["{exe}", "hook", "codex"]
-
-# Add to CLAUDE.md / AGENTS.md
-{AGENT_GUIDE}"#
-    )
+fn print_feedback(project: &Path, say_none: bool) {
+    let pending = feedback::take_pending(project);
+    if !pending.is_empty() {
+        print!("{}", feedback::format(&pending));
+    } else if say_none {
+        println!("No new feedback.");
+    }
 }
