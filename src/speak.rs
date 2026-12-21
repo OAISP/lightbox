@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::item::{home_dir, prose};
-use crate::pane::{decode_bytes, play_until};
+use crate::pane::{Pcm, decode_bytes, play_until};
 use crate::queue::{now_millis, state_dir};
 
 /// OpenAI's limit per request; longer text is split at sentence ends.
@@ -38,6 +38,17 @@ pub struct Tts {
     api_key_env: Option<String>,
     instructions: Option<String>,
     speed: Option<f64>,
+    #[serde(default)]
+    response_format: Format,
+}
+
+/// What to ask the server for: WAV describes itself; `pcm` is OpenAI's raw 24 kHz mono s16le.
+#[derive(Deserialize, Debug, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Format {
+    #[default]
+    Wav,
+    Pcm,
 }
 
 #[derive(Debug, PartialEq)]
@@ -96,16 +107,19 @@ impl Tts {
         format!("{} · {} at {}, {key}", self.model, self.voice, self.endpoint)
     }
 
-    fn synthesize(&self, text: &str, voice: Option<&str>) -> Result<crate::pane::Pcm> {
+    fn synthesize(&self, text: &str, voice: Option<&str>) -> Result<Pcm> {
         // ring keeps the release builds free of cmake/nasm; it lacks only post-quantum key exchange.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let url = format!("{}/audio/speech", self.endpoint.trim_end_matches('/'));
+        let url = speech_url(&self.endpoint);
         let mut body = json!({
             "model": self.model,
             "input": text,
             "voice": voice.unwrap_or(&self.voice),
-            "response_format": "wav",
+            "response_format": match self.response_format {
+                Format::Wav => "wav",
+                Format::Pcm => "pcm",
+            },
         });
         if let Some(i) = &self.instructions {
             body["instructions"] = i.as_str().into();
@@ -128,8 +142,18 @@ impl Tts {
         if !status.is_success() {
             bail!("{url}: {status}: {}", api_error(&bytes));
         }
-        decode_bytes(fix_streamed_wav(bytes), "wav").context("the endpoint did not return WAV audio")
+        match self.response_format {
+            Format::Wav => {
+                decode_bytes(fix_streamed_wav(bytes), "wav").context("the endpoint did not return WAV audio")
+            }
+            Format::Pcm => Ok(pcm_s16le(&bytes)),
+        }
     }
+}
+
+fn pcm_s16le(bytes: &[u8]) -> Pcm {
+    let samples = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
+    Pcm { samples: std::sync::Arc::new(samples), rate: 24000, channels: 1 }
 }
 
 /// Streaming servers send WAV before they know its length, with `0xFFFFFFFF` as the RIFF and data
@@ -152,6 +176,12 @@ fn fix_streamed_wav(mut wav: Vec<u8>) -> Vec<u8> {
         at += 8 + size + size % 2;
     }
     wav
+}
+
+/// Accepts the base URL (`…/v1`) or the full one (`…/v1/audio/speech`).
+fn speech_url(endpoint: &str) -> String {
+    let base = endpoint.trim_end_matches('/');
+    if base.ends_with("/audio/speech") { base.to_string() } else { format!("{base}/audio/speech") }
 }
 
 fn api_error(body: &[u8]) -> String {
@@ -346,6 +376,12 @@ mod tests {
         wav.extend(std::iter::repeat_n(0u8, 4800));
         let pcm = decode_bytes(fix_streamed_wav(wav), "wav").unwrap();
         assert_eq!((pcm.rate, pcm.channels, pcm.samples.len()), (24000, 1, 2400));
+    }
+
+    #[test]
+    fn endpoint_may_be_base_or_full_url() {
+        assert_eq!(speech_url("http://h:1/v1/"), "http://h:1/v1/audio/speech");
+        assert_eq!(speech_url("http://h:1/v1/audio/speech"), "http://h:1/v1/audio/speech");
     }
 
     #[test]

@@ -98,6 +98,7 @@ voice = "af_heart"
 # api_key = "…"                    # or read from api_key_env, default OPENAI_API_KEY
 # instructions = "Calm and brief"  # for models that take a style prompt
 # speed = 1.0
+# response_format = "pcm"          # for servers that only send raw 24 kHz PCM; default "wav"
 ```
 
 Then run `lightbox setup` again so agents learn the tag; setup only teaches it once speech is configured. Speech plays in the background, without the pane. A new reply cuts off the previous one, `lightbox speak --stop` silences it, and `lightbox doctor` shows the last background error.
