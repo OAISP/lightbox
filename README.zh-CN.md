@@ -74,11 +74,11 @@ lightbox parse < reply.md
 | 终端 | 何时打开 |
 |---|---|
 | tmux、WezTerm、iTerm2、kitty（需开启远程控制） | 媒体到达时 |
-| Windows Terminal、zellij | 项目首次出现媒体后，在你下次提交提示词时打开（它们只能拆分当前聚焦的标签页） |
+| Windows Terminal、zellij | 项目首次出现媒体后，在你下次提交提示词时打开（它们只能拆分当前聚焦的标签页；设置 `LIGHTBOX_AUTOSPLIT=always` 则不等待） |
 | 其他终端 | 在另一个标签页中运行 `lightbox pane` |
 
 - **每个项目一个面板**（以所在的 git 仓库为准）；`lightbox pane --all` 显示所有项目。
-- **关闭：** 智能体会话结束时，面板随之关闭。按 `q` 隐藏面板，直到有新媒体到达；`lightbox open` 可重新打开。
+- **关闭：** 智能体会话结束时，面板随之关闭。按 `q` 关闭面板，有新媒体时按上表重新打开；`lightbox open` 可立即打开。
 
 | 按键 | |
 |---|---|
@@ -164,22 +164,27 @@ curl -sf --data-binary @- https://images.internal/generate -o "$LIGHTBOX_OUT/out
 
 ### config.toml
 
-| 键 | 默认值 | |
+各键写在所属的段标题下，与上文示例一致。
+
+| `[tts]` | 默认值 | |
 |---|---|---|
-| `tts.endpoint`、`tts.model`、`tts.voice` | 必填 | 服务地址（`…/v1` 或完整的 `…/audio/speech`）、模型和音色 |
-| `tts.api_key` / `tts.api_key_env` | `$OPENAI_API_KEY` | 密钥；本地服务通常不需要（若写在文件里，请执行 `chmod 600`） |
-| `tts.instructions`、`tts.speed` | — | 风格提示（支持的模型才有效），以及语速（0.25–4） |
-| `tts.response_format` | `"wav"` | 只输出 24 kHz 原始 PCM 的服务请设为 `"pcm"` |
-| `tts.warm_up` | `1.5` | 播放语音前的静音秒数，用于唤醒蓝牙耳机；有线设备可设为 `0` |
-| `tags.<name>.run`、`.description` | 必填 | 程序及其参数，以及智能体应在何时使用该标签 |
-| `tags.<name>.timeout`、`.max_per_reply` | `120`、`3` | 程序超时秒数，以及每条回复最多调用次数 |
+| `endpoint`、`model`、`voice` | 必填 | 服务地址（`…/v1` 或完整的 `…/audio/speech`）、模型和音色 |
+| `api_key` / `api_key_env` | `$OPENAI_API_KEY` | 密钥；本地服务通常不需要（若写在文件里，请执行 `chmod 600`） |
+| `instructions`、`speed` | — | 风格提示（支持的模型才有效），以及语速（0.25–4） |
+| `response_format` | `"wav"` | 只输出 24 kHz 原始 PCM 的服务请设为 `"pcm"` |
+| `warm_up` | `1.5` | 播放语音前的静音秒数，用于唤醒蓝牙耳机；有线设备可设为 `0` |
+
+| `[tags.<name>]` | 默认值 | |
+|---|---|---|
+| `run`、`description` | 必填 | 程序及其参数，以及智能体应在何时使用该标签 |
+| `timeout`、`max_per_reply` | `120`、`3` | 程序超时秒数，以及每条回复最多调用次数 |
 
 ### 环境变量
 
 | 变量 | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | 强制使用 `kitty`、`iterm2`、`sixel` 或 `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT=0` | 不自动拆分终端，手动运行 `lightbox pane` |
+| `LIGHTBOX_AUTOSPLIT` | `0`：不自动拆分终端，手动运行 `lightbox pane`；`always`：在 Windows Terminal 和 zellij 中，媒体一到达就拆分当前聚焦的标签页 |
 | `LIGHTBOX_TTS=off` | 关闭语音 |
 | `LIGHTBOX_CONFIG` | 配置文件路径 |
 | `LIGHTBOX_HOME` | 状态目录（默认 `$XDG_STATE_HOME/lightbox`；macOS 为 `~/Library/Application Support/lightbox`；Windows 为 `%LOCALAPPDATA%\lightbox`） |

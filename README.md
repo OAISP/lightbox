@@ -74,11 +74,11 @@ The pane splits the agent's own terminal pane, even after you switch tabs:
 | Terminal | Opens |
 |---|---|
 | tmux, WezTerm, iTerm2, kitty (remote control on) | when media arrives |
-| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab) |
+| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab; `LIGHTBOX_AUTOSPLIT=always` doesn't wait) |
 | anything else | run `lightbox pane` in a second tab |
 
 - **One pane per project** (the enclosing git repo); `lightbox pane --all` shows every project.
-- **Closing:** a pane closes when its agent's session ends. `q` hides it until new media arrives, and `lightbox open` brings it back.
+- **Closing:** a pane closes when its agent's session ends. `q` closes it until new media opens it again as above, and `lightbox open` brings it back at once.
 
 | Keys | |
 |---|---|
@@ -164,22 +164,27 @@ curl -sf --data-binary @- https://images.internal/generate -o "$LIGHTBOX_OUT/out
 
 ### config.toml
 
-| Key | Default | |
+Keys go under their section header, as in the examples above.
+
+| `[tts]` | Default | |
 |---|---|---|
-| `tts.endpoint`, `tts.model`, `tts.voice` | required | the server URL (`…/v1` or the full `…/audio/speech`), the model and the voice |
-| `tts.api_key` / `tts.api_key_env` | `$OPENAI_API_KEY` | the key; local servers usually need none (if you put it in the file, `chmod 600` it) |
-| `tts.instructions`, `tts.speed` | — | a style prompt (for models that take one), and speed from 0.25 to 4 |
-| `tts.response_format` | `"wav"` | `"pcm"` for servers that only send raw 24 kHz PCM |
-| `tts.warm_up` | `1.5` | seconds of silence before speech, so Bluetooth earbuds are awake; `0` when wired |
-| `tags.<name>.run`, `.description` | required | the program and arguments, and when agents should use the tag |
-| `tags.<name>.timeout`, `.max_per_reply` | `120`, `3` | seconds before the program is killed, and calls per reply |
+| `endpoint`, `model`, `voice` | required | the server URL (`…/v1` or the full `…/audio/speech`), the model and the voice |
+| `api_key` / `api_key_env` | `$OPENAI_API_KEY` | the key; local servers usually need none (if you put it in the file, `chmod 600` it) |
+| `instructions`, `speed` | — | a style prompt (for models that take one), and speed from 0.25 to 4 |
+| `response_format` | `"wav"` | `"pcm"` for servers that only send raw 24 kHz PCM |
+| `warm_up` | `1.5` | seconds of silence before speech, so Bluetooth earbuds are awake; `0` when wired |
+
+| `[tags.<name>]` | Default | |
+|---|---|---|
+| `run`, `description` | required | the program and arguments, and when agents should use the tag |
+| `timeout`, `max_per_reply` | `120`, `3` | seconds before the program is killed, and calls per reply |
 
 ### Environment
 
 | Variable | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | force `kitty`, `iterm2`, `sixel` or `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT=0` | never split; run `lightbox pane` yourself |
+| `LIGHTBOX_AUTOSPLIT` | `0`: never split, run `lightbox pane` yourself; `always`: in Windows Terminal and zellij, split as soon as media arrives, in whichever tab is focused |
 | `LIGHTBOX_TTS=off` | mute speech |
 | `LIGHTBOX_CONFIG` | the config file path |
 | `LIGHTBOX_HOME` | the state directory (default `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox` on macOS, `%LOCALAPPDATA%\lightbox` on Windows) |

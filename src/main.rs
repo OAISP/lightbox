@@ -13,7 +13,7 @@ mod tags;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use item::{Item, Kind};
@@ -128,7 +128,16 @@ fn main() -> Result<()> {
     let project = item::project_root(&cwd);
     match cli.cmd {
         Cmd::Pane { project: chosen, all, watch } => {
-            let scope = if all { queue::Scope::All } else { queue::Scope::Project(chosen.unwrap_or(project)) };
+            let project = match chosen {
+                // Spelled the way other commands spell it, so the pane finds their items.
+                Some(p) if p.is_relative() => {
+                    std::env::set_current_dir(&p).with_context(|| format!("open {}", p.display()))?;
+                    item::project_root(&std::env::current_dir()?)
+                }
+                Some(p) => p,
+                None => project,
+            };
+            let scope = if all { queue::Scope::All } else { queue::Scope::Project(project) };
             // A pane that dies with an error leaves the terminal asking to restart it; say why, then exit cleanly.
             if let Err(e) = pane::run(scope, watch) {
                 eprintln!("lightbox pane stopped: {e:#}\npress Enter to close");
@@ -181,19 +190,18 @@ fn main() -> Result<()> {
                 "codex" => hook::codex(payload.as_deref().unwrap_or("{}")),
                 other => bail!("unknown host {other}; expected claude, codex, pi or prompt"),
             };
-            match reply {
-                Ok((text, cwd)) => {
-                    tags::in_background(&text, &item::project_root(&cwd));
-                    // Replies can quote examples or mention files that don't exist; only real media is shown.
-                    let mut items = item::parse_markup(&text, &cwd, &host);
-                    items.retain(|it| it.paths.iter().all(|p| p.is_file()));
-                    deliver(&items, &item::project_root(&cwd), false)
-                }
-                Err(e) => {
-                    eprintln!("lightbox: {e:#}");
-                    Ok(())
-                }
+            let done = reply.and_then(|(text, cwd)| {
+                let project = item::project_root(&cwd);
+                tags::in_background(&text, &project);
+                // Replies can quote examples or mention files that don't exist; only real media is shown.
+                let mut items = item::parse_markup(&text, &cwd, &host);
+                items.retain(|it| it.paths.iter().all(|p| p.is_file()));
+                deliver(&items, &project, false)
+            });
+            if let Err(e) = done {
+                eprintln!("lightbox: {e:#}");
             }
+            Ok(())
         }
         Cmd::Open => {
             println!("{}", launch::ensure_pane(&project, launch::Trigger::User).describe());
@@ -297,7 +305,7 @@ fn hyperlink(p: &Path) -> String {
 fn print_feedback(project: &Path, say_none: bool) {
     let pending = feedback::take_pending(project);
     if !pending.is_empty() {
-        print!("{}", feedback::format(&pending));
+        print!("{}", feedback::format(&pending, project));
     } else if say_none {
         println!("No new feedback.");
     }

@@ -1,7 +1,7 @@
 //! Wiring lightbox into Claude Code, Codex and pi. Every integration is a pure edit of one file's
 //! text, so install, uninstall and status share one code path and re-running changes nothing.
 
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -98,7 +98,6 @@ pub struct Edit {
 /// What it takes to install (or remove) lightbox for `agent`, and anything that blocks it.
 pub fn plan(agent: Agent, exe: &str, install: bool) -> (Vec<Edit>, Vec<String>) {
     let Some(dir) = agent.dir() else { return (Vec::new(), Vec::new()) };
-    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
     let mut edits = Vec::new();
     let mut problems = Vec::new();
     let mut extension = None;
@@ -110,30 +109,44 @@ pub fn plan(agent: Agent, exe: &str, install: bool) -> (Vec<Edit>, Vec<String>) 
     let guide = match agent {
         Agent::Claude => {
             let path = dir.join("settings.json");
-            let text = read(&path);
-            edit(path, claude_settings(&text, exe, install).map_err(|e| format!("settings.json: {e:#}")));
+            let change = read(&path)
+                .and_then(|text| claude_settings(&text, exe, install).map_err(|e| format!("settings.json: {e:#}")));
+            edit(path, change);
             dir.join("CLAUDE.md")
         }
         Agent::Codex => {
             let path = dir.join("config.toml");
-            let text = read(&path);
-            edit(path, codex_config(&text, exe, install));
+            let change = read(&path).and_then(|text| codex_config(&text, exe, install));
+            edit(path, change);
             dir.join("AGENTS.md")
         }
         Agent::Pi => {
             let path = dir.join("extensions").join("lightbox.ts");
             let want = install.then(|| pi_extension(exe));
-            if path.exists() != want.is_some() || want.as_ref().is_some_and(|w| *w != read(&path)) {
+            if path.exists() != want.is_some() || want.as_ref().is_some_and(|w| read(&path).as_ref() != Ok(w)) {
                 extension = Some(Edit { path, new: want });
             }
             dir.join("AGENTS.md")
         }
     };
-    let text = read(&guide);
-    // Removing the guide from a file that held nothing else removes the file.
-    edits.extend(guide_block(&text, install).map(|t| Edit { path: guide, new: (!t.is_empty()).then_some(t) }));
+    match read(&guide) {
+        // Removing the guide from a file that held nothing else removes the file.
+        Ok(text) => {
+            edits.extend(guide_block(&text, install).map(|t| Edit { path: guide, new: (!t.is_empty()).then_some(t) }))
+        }
+        Err(e) => problems.push(e),
+    }
     edits.extend(extension);
     (edits, problems)
+}
+
+/// The text of a file to edit, empty if there is none. One that can't be read must be left alone, not
+/// taken for empty and replaced.
+fn read(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+        r => r.map_err(|e| format!("{} can't be edited: {e}", crate::item::file_name(path))),
+    }
 }
 
 /// Writes each edit; with `backup`, keeps the first version of every file as `<name>.lightbox-backup`.
@@ -159,6 +172,10 @@ pub fn apply(edits: &[Edit], backup: bool) -> Result<()> {
 }
 
 pub fn run(uninstall: bool, yes: bool) -> Result<()> {
+    // The config decides which speech and tag instructions agents get; guessing would drop them.
+    if !uninstall {
+        crate::config::load()?;
+    }
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let agents: Vec<Agent> = Agent::ALL.into_iter().filter(|a| a.installed()).collect();
     if agents.is_empty() {
@@ -226,8 +243,16 @@ curl -sSLo ~/.pi/agent/extensions/lightbox.ts https://raw.githubusercontent.com/
     )
 }
 
-fn shell_word(s: &str) -> String {
-    if s.contains([' ', '\'', '"']) { format!("\"{}\"", s.replace('"', "\\\"")) } else { s.to_string() }
+/// A program path for a hook command, which Claude Code runs through sh, or on Windows through
+/// Git Bash or PowerShell: forward slashes need no quoting in either.
+fn shell_word(path: &str) -> String {
+    let path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    if path.chars().all(|c| c.is_alphanumeric() || "/._-+:~".contains(c)) {
+        return path;
+    }
+    let escaped: String =
+        path.chars().flat_map(|c| "\\\"$`".contains(c).then_some('\\').into_iter().chain([c])).collect();
+    format!("\"{escaped}\"")
 }
 
 /// Claude Code events lightbox hooks, and the `lightbox` arguments each runs.
@@ -374,6 +399,23 @@ mod tests {
         assert!(moved.contains("/new/lightbox hook claude") && !moved.contains("/bin/lightbox"));
         let removed: Value = serde_json::from_str(&claude_settings(&installed, EXE, false).unwrap().unwrap()).unwrap();
         assert_eq!(removed, serde_json::from_str::<Value>(original).unwrap());
+    }
+
+    #[test]
+    fn unreadable_files_are_left_alone() {
+        let path = std::env::temp_dir().join(format!("lightbox-utf16-{}.md", std::process::id()));
+        assert_eq!(read(&path), Ok(String::new()));
+        std::fs::write(&path, b"\xff\xfe#\0 \0").unwrap();
+        assert!(read(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn hook_commands_survive_the_shell() {
+        assert_eq!(shell_word("/opt/bin/lightbox"), "/opt/bin/lightbox");
+        assert_eq!(shell_word("/my $dir/lightbox"), r#""/my \$dir/lightbox""#);
+        #[cfg(windows)]
+        assert_eq!(shell_word(r"C:\Users\me\lightbox.exe"), "C:/Users/me/lightbox.exe");
     }
 
     #[test]

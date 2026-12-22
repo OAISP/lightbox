@@ -3,7 +3,7 @@
 use std::io::IsTerminal;
 use std::path::Path;
 
-use crate::launch::{Terminal, which};
+use crate::launch::{Terminal, split_always, which};
 use crate::queue::{Scope, pane_alive};
 use crate::setup::{self, Agent};
 
@@ -49,9 +49,12 @@ pub fn run(project: &Path) {
         row(Mark::Bad, "ffmpeg", "missing: video won't load, nor audio formats beyond wav/mp3/flac/ogg/aac");
     }
     #[cfg(target_os = "linux")]
-    match crate::pane::linux_player() {
-        Some(p) => row(Mark::Good, "audio", p),
-        None => row(Mark::Bad, "audio", "no player: install pipewire, pulseaudio-utils, alsa-utils or ffmpeg"),
+    match (crate::pane::linux_player(), sound_server_answers()) {
+        (None, _) => row(Mark::Bad, "audio", "no player: install pipewire, pulseaudio-utils, alsa-utils or ffmpeg"),
+        (Some(p), Some(false)) => {
+            row(Mark::Bad, "audio", &format!("{p}, but the sound server isn't answering `pactl info`"))
+        }
+        (Some(p), _) => row(Mark::Good, "audio", p),
     }
 
     match crate::speak::config() {
@@ -90,7 +93,12 @@ pub fn run(project: &Path) {
             row(Mark::Off, "panes", "auto-split off (LIGHTBOX_AUTOSPLIT=0): run `lightbox pane`")
         }
         Some(t) if t.targets_agent_pane() => row(Mark::Good, t.name(), "panes open beside the agent"),
-        Some(t) => row(Mark::Good, t.name(), "panes open with your next prompt (it cannot target a tab)"),
+        Some(t) if split_always() => row(Mark::Good, t.name(), "panes open at once, in whichever tab is focused"),
+        Some(t) => row(
+            Mark::Good,
+            t.name(),
+            "panes open with your next prompt (it cannot target a tab); LIGHTBOX_AUTOSPLIT=always opens them at once",
+        ),
         None => row(Mark::Bad, "panes", "this terminal can't split: run `lightbox pane` in a second tab"),
     }
 
@@ -105,5 +113,26 @@ pub fn run(project: &Path) {
         (true, g) => row(Mark::Good, "running", g.as_deref().unwrap_or("")),
         (false, Some(g)) => row(Mark::Off, "not running", &format!("last time: {g}")),
         (false, None) => row(Mark::Off, "not running", "never opened in this project"),
+    }
+}
+
+/// Whether the PulseAudio-compatible sound server answers; `None` without `pactl` to ask.
+#[cfg(target_os = "linux")]
+fn sound_server_answers() -> Option<bool> {
+    use std::process::{Command, Stdio};
+    which("pactl")?;
+    let mut child = Command::new("pactl").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                return Some(false);
+            }
+        }
     }
 }

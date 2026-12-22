@@ -4,8 +4,9 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::LazyLock;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -178,46 +179,79 @@ fn run(tag: &Tag, call: &Call, index: usize, project: &Path) -> Result<Vec<PathB
         .current_dir(project)
         .env("LIGHTBOX_TAG", &call.name)
         .env("LIGHTBOX_PROJECT", project)
-        .env("LIGHTBOX_OUT", &out)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("LIGHTBOX_OUT", &out);
     for (key, value) in &call.attrs {
         cmd.env(format!("LIGHTBOX_ATTR_{}", key.to_ascii_uppercase().replace('-', "_")), value);
     }
-    let mut child = cmd.spawn().with_context(|| format!("run {program}"))?;
+    let timeout = Duration::from_secs(tag.timeout.unwrap_or(DEFAULT_TIMEOUT));
+    let printed = output(cmd, &call.text, timeout).with_context(|| program.clone())?;
+    Ok(printed.lines().filter(|l| !l.trim().is_empty()).map(|l| resolve(project, l)).filter(|p| p.is_file()).collect())
+}
+
+/// Runs `cmd` with `input` on stdin and returns what it printed by the time it exited.
+fn output(mut cmd: Command, input: &str, timeout: Duration) -> Result<String> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group, so a timeout ends the helpers it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn()?;
     let (mut stdin, stdout, stderr) =
         (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let text = call.text.clone();
+    let text = input.to_string();
     std::thread::spawn(move || stdin.write_all(text.as_bytes()));
-    let read_all = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = r.read_to_string(&mut s);
-            s
-        })
-    };
-    let (stdout, stderr) = (read_all(Box::new(stdout)), read_all(Box::new(stderr)));
-    let timeout = tag.timeout.unwrap_or(DEFAULT_TIMEOUT);
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let (stdout, stderr) = (chunks_of(stdout), chunks_of(stderr));
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            bail!("{program} timed out after {timeout}s");
+            kill_group(&mut child);
+            bail!("timed out after {}s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     if !status.success() {
-        let err = stderr.join().unwrap_or_default();
+        let err = received(&stderr);
         let tail: Vec<&str> = err.trim().lines().rev().take(3).collect();
         let code = status.code().map_or_else(|| status.to_string(), |c| format!("code {c}"));
-        bail!("{program} exited with {code}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+        bail!("exited with {code}: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
     }
-    let printed = stdout.join().unwrap_or_default();
-    Ok(printed.lines().filter(|l| !l.trim().is_empty()).map(|l| resolve(project, l)).filter(|p| p.is_file()).collect())
+    Ok(received(&stdout))
+}
+
+fn kill_group(child: &mut Child) {
+    // SAFETY: signals the process group `child` was started to lead.
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn chunks_of(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Everything an exited program wrote. A helper left in the background can hold the pipe open, so the
+/// end of the pipe is waited for only briefly.
+fn received(pipe: &Receiver<Vec<u8>>) -> String {
+    let until = Instant::now() + Duration::from_millis(500);
+    let mut bytes = Vec::new();
+    while let Ok(chunk) = pipe.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        bytes.extend(chunk);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Queues the media among `paths` as one set, noted with the tag's text.
@@ -289,6 +323,20 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].text, "a cat\nreviewing code");
         assert_eq!((calls[0].attr("size"), calls[0].attr("style")), (Some("1024x768"), Some("ink")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_helpers_hold_nothing_up() {
+        let sh = |script: &str, timeout| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            output(cmd, "in", timeout)
+        };
+        let started = Instant::now();
+        assert_eq!(sh("sleep 5 & cat; echo /a.png", Duration::from_secs(4)).unwrap(), "in/a.png\n");
+        assert!(sh("sleep 5; echo late", Duration::from_millis(200)).unwrap_err().to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

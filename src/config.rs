@@ -47,5 +47,6 @@ pub fn load() -> Result<Config> {
             bail!("{}: tag name {name:?} must be lowercase letters, digits and dashes", path.display());
         }
     }
+    crate::tags::record("config", &Ok(()));
     Ok(config)
 }

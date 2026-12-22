@@ -4,10 +4,10 @@ use std::io::Read;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel, sync_channel};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use crossterm::event::KeyCode;
 use image::{DynamicImage, RgbImage};
 use ratatui::Frame;
@@ -19,8 +19,8 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
 use serde_json::Value;
 
-use super::audio::{Pcm, Player, decode_ffmpeg, progress_line};
-use super::{ACCENT, ItemView, Keys, draw_image, draw_image_no_upscale, fmt_bytes};
+use super::audio::{Clip, Player, progress_line};
+use super::{ACCENT, ItemView, Keys, draw_image, draw_image_no_upscale, fmt_bytes, parallel};
 use crate::item::fmt_time;
 use crate::launch::which;
 
@@ -40,24 +40,22 @@ pub struct Meta {
 pub struct Loaded {
     meta: Meta,
     poster: DynamicImage,
-    strip: Vec<(f64, DynamicImage)>,
-    audio: Option<Pcm>,
 }
 
 pub fn load(path: &Path, at: f64) -> Result<Loaded> {
     if which("ffmpeg").is_none() || which("ffprobe").is_none() {
         bail!("video needs ffmpeg and ffprobe on PATH — press o to open it externally");
     }
-    let meta = probe(path)?;
-    let strip = (0..STRIP)
-        .filter_map(|i| {
-            let t = meta.duration * (i as f64 + 0.5) / STRIP as f64;
-            Some((t, frame_at(path, t, 320).ok()?))
-        })
-        .collect();
-    let poster = frame_at(path, at.min(meta.duration), FRAME_PX)?;
-    let audio = if meta.has_audio { decode_ffmpeg(path).ok() } else { None };
-    Ok(Loaded { meta, poster, strip, audio })
+    let (meta, poster) = std::thread::scope(|s| {
+        let poster = s.spawn(|| frame_at(path, at, FRAME_PX));
+        (probe(path), poster.join())
+    });
+    let meta = meta?;
+    let poster = match poster {
+        Ok(Ok(img)) => img,
+        _ => still(path, at.min(meta.duration))?,
+    };
+    Ok(Loaded { meta, poster })
 }
 
 fn probe(path: &Path) -> Result<Meta> {
@@ -97,6 +95,13 @@ fn frame_at(path: &Path, t: f64, max_w: u32) -> Result<DynamicImage> {
     Ok(image::load_from_memory(&out.stdout)?)
 }
 
+/// The frame shown at `t`, or the closest one before it: there is none at the very end, and audio can
+/// outlast the video.
+fn still(path: &Path, t: f64) -> Result<DynamicImage> {
+    let frame = [0.0, 0.1, 1.0, t].into_iter().find_map(|back| frame_at(path, (t - back).max(0.0), FRAME_PX).ok());
+    frame.with_context(|| format!("no frame at {t:.2}s"))
+}
+
 /// A playback frame, already encoded on the reader thread when the terminal speaks Sixel.
 enum Shown {
     Image(StatefulProtocol),
@@ -118,6 +123,10 @@ fn encode_sixel(img: &RgbImage) -> Option<String> {
 /// Puts pre-encoded Sixel in place without erasing the area first. ratatui-image erases before
 /// every image, which makes consecutive video frames flash; same-size frames fully cover each other.
 fn render_sixel(f: &mut Frame, area: Rect, data: &str, cols: u16, rows: u16) {
+    // Sixel can't be clipped; after the pane shrinks, frames of the right size are on their way.
+    if cols > area.width || rows > area.height {
+        return;
+    }
     let x = area.x + area.width.saturating_sub(cols) / 2;
     let y = area.y + area.height.saturating_sub(rows) / 2;
     let target = Rect::new(x, y, cols, rows).intersection(area);
@@ -135,13 +144,15 @@ fn render_sixel(f: &mut Frame, area: Rect, data: &str, cols: u16, rows: u16) {
 
 struct Playback {
     child: Child,
+    /// Columns and rows its frames are sized for.
+    cells: (u16, u16),
     frames: Receiver<Decoded>,
     started: Instant,
     from: f64,
 }
 
 impl Playback {
-    fn start(path: &Path, from: f64, w: u32, h: u32, sixel: bool) -> Result<Self> {
+    fn start(path: &Path, from: f64, (cols, rows, w, h): (u16, u16, u32, u32), sixel: bool) -> Result<Self> {
         let mut child = Command::new("ffmpeg")
             .args(["-v", "error", "-ss", &format!("{from:.3}"), "-re", "-i"])
             .arg(path)
@@ -165,7 +176,7 @@ impl Playback {
                 }
             }
         });
-        Ok(Self { child, frames: rx, started: Instant::now(), from })
+        Ok(Self { child, cells: (cols, rows), frames: rx, started: Instant::now(), from })
     }
 
     fn position(&self) -> f64 {
@@ -184,9 +195,15 @@ pub struct VideoView {
     path: PathBuf,
     meta: Meta,
     picker: Picker,
+    /// Height over width as displayed; the stream's own size ignores rotation.
+    aspect: f64,
     frame: Shown,
-    strip: Vec<(f64, StatefulProtocol)>,
+    /// Evenly spaced frames, filled in as they are decoded.
+    strip: Vec<(f64, Option<StatefulProtocol>)>,
+    strip_frames: Receiver<(usize, DynamicImage)>,
     pos: f64,
+    /// The frame being decoded for a paused seek, and its position.
+    seeking: Option<(f64, Receiver<Result<DynamicImage>>)>,
     playback: Option<Playback>,
     audio: Option<Player>,
     frame_area: Rect,
@@ -206,15 +223,25 @@ impl VideoView {
             m.codec,
             if m.has_audio { " + audio" } else { "" }
         );
+        let times: Vec<f64> = (0..STRIP).map(|i| m.duration * (i as f64 + 0.5) / STRIP as f64).collect();
+        let audio = m.has_audio.then(|| Player::new(Clip::soundtrack(&path, m.duration)));
+        let (tx, strip_frames) = channel();
+        let (video, at_times) = (path.clone(), times.clone());
+        std::thread::spawn(move || {
+            parallel(STRIP, |i| frame_at(&video, at_times[i], 320).map(|img| tx.send((i, img))));
+        });
         Self {
             path,
             picker: picker.clone(),
+            aspect: l.poster.height().max(1) as f64 / l.poster.width().max(1) as f64,
             frame: Shown::Image(picker.new_resize_protocol(l.poster)),
-            strip: l.strip.into_iter().map(|(t, img)| (t, picker.new_resize_protocol(img))).collect(),
+            strip: times.into_iter().map(|t| (t, None)).collect(),
+            strip_frames,
+            seeking: None,
             pos: at.min(l.meta.duration),
             meta: l.meta,
             playback: None,
-            audio: l.audio.map(Player::new),
+            audio,
             frame_area: Rect::default(),
             error: None,
             info,
@@ -230,27 +257,30 @@ impl VideoView {
         let font = self.picker.font_size();
         let (fw, fh) = (font.width.max(1) as f64, font.height.max(1) as f64);
         let cap = if self.picker.protocol_type() == ProtocolType::Halfblocks { 320 } else { FRAME_PX };
-        let aspect = self.meta.height.max(1) as f64 / self.meta.width.max(1) as f64;
         let mut cols = (self.frame_area.width as f64).min(cap as f64 / fw).max(8.0);
-        let mut rows = (cols * fw * aspect / fh).round();
+        let mut rows = (cols * fw * self.aspect / fh).round();
         if rows > self.frame_area.height as f64 {
             rows = (self.frame_area.height as f64).max(4.0);
-            cols = (rows * fh / aspect / fw).round();
+            cols = (rows * fh / self.aspect / fw).round();
         }
         let (cols, rows) = (cols as u16, rows as u16);
         (cols, rows, cols as u32 * font.width as u32, rows as u32 * font.height as u32)
+    }
+
+    fn play_frames(&mut self) {
+        let sixel = self.picker.protocol_type() == ProtocolType::Sixel;
+        match Playback::start(&self.path, self.pos, self.decode_size(), sixel) {
+            Ok(p) => (self.playback, self.error) = (Some(p), None),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
     }
 
     fn play(&mut self) {
         if self.pos >= self.meta.duration - 0.1 {
             self.pos = 0.0;
         }
-        let (_, _, w, h) = self.decode_size();
-        let sixel = self.picker.protocol_type() == ProtocolType::Sixel;
-        match Playback::start(&self.path, self.pos, w, h, sixel) {
-            Ok(p) => self.playback = Some(p),
-            Err(e) => self.error = Some(format!("{e:#}")),
-        }
+        self.seeking = None;
+        self.play_frames();
         if let Some(a) = &mut self.audio {
             a.seek(self.pos);
             a.play();
@@ -272,12 +302,41 @@ impl VideoView {
         self.pos = t.clamp(0.0, self.meta.duration);
         if was_playing {
             self.play();
-        } else {
-            match frame_at(&self.path, self.pos, FRAME_PX) {
-                Ok(img) => self.frame = Shown::Image(self.picker.new_resize_protocol(img)),
-                Err(e) => self.error = Some(format!("{e:#}")),
-            }
+        } else if self.seeking.is_none() {
+            self.decode_still();
         }
+    }
+
+    fn decode_still(&mut self) {
+        let (tx, rx) = channel();
+        let (path, t) = (self.path.clone(), self.pos);
+        std::thread::spawn(move || tx.send(still(&path, t)));
+        self.seeking = Some((t, rx));
+    }
+
+    /// Takes in frames decoded in the background; returns whether any arrived.
+    fn receive(&mut self) -> bool {
+        let mut arrived = false;
+        while let Ok((i, img)) = self.strip_frames.try_recv() {
+            self.strip[i].1 = Some(self.picker.new_resize_protocol(img));
+            arrived = true;
+        }
+        let Some((t, rx)) = &self.seeking else { return arrived };
+        let decoded = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return arrived,
+            r => r.unwrap_or_else(|_| Err(anyhow!("decoding crashed"))),
+        };
+        let moved_on = *t != self.pos;
+        self.seeking = None;
+        match decoded {
+            Ok(img) => (self.frame, self.error) = (Shown::Image(self.picker.new_resize_protocol(img)), None),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        // Seeks made meanwhile were skipped, except the last.
+        if moved_on {
+            self.decode_still();
+        }
+        true
     }
 
     fn strip_index(&self) -> usize {
@@ -306,7 +365,9 @@ impl ItemView for VideoView {
         let cells = Layout::horizontal(vec![Constraint::Fill(1); self.strip.len().max(1)]).spacing(1).split(strip);
         let current = self.strip_index();
         for (i, ((_, proto), cell)) in self.strip.iter_mut().zip(cells.iter()).enumerate() {
-            draw_image(f, *cell, proto);
+            if let Some(proto) = proto {
+                draw_image(f, *cell, proto);
+            }
             let tick = if i == current { "▲" } else { "·" };
             let mark = Rect::new(cell.x, marker.y, cell.width, 1);
             f.render_widget(
@@ -349,10 +410,16 @@ impl ItemView for VideoView {
 
     /// Redraws only on a new frame or a new second on the clock.
     fn tick(&mut self) -> bool {
-        let Some(p) = &mut self.playback else { return false };
+        let arrived = self.receive();
+        let (cols, rows, ..) = self.decode_size();
+        let Some(p) = &mut self.playback else { return arrived };
         let second = self.pos as u64;
         self.pos = p.position().min(self.meta.duration);
-        let mut changed = self.pos as u64 != second;
+        if p.cells != (cols, rows) {
+            self.play_frames();
+            return true;
+        }
+        let mut changed = arrived || self.pos as u64 != second;
         let mut latest = None;
         loop {
             match p.frames.try_recv() {
@@ -366,7 +433,6 @@ impl ItemView for VideoView {
             }
         }
         if let Some(frame) = latest {
-            let (cols, rows, ..) = self.decode_size();
             self.frame = match frame {
                 Decoded::Sixel(data) => Shown::Sixel { data, cols, rows },
                 Decoded::Rgb(img) => Shown::Image(self.picker.new_resize_protocol(DynamicImage::ImageRgb8(img))),
@@ -380,7 +446,10 @@ impl ItemView for VideoView {
     }
 
     fn info(&self) -> String {
-        self.info.clone()
+        match self.audio.as_ref().and_then(|a| a.error.as_ref()) {
+            Some(e) => format!("{} · ⚠ no sound: {e}", self.info),
+            None => self.info.clone(),
+        }
     }
 
     fn keys(&self) -> Keys {

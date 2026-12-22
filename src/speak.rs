@@ -134,7 +134,7 @@ impl Tts {
 
 fn pcm_s16le(bytes: &[u8]) -> Pcm {
     let samples = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
-    Pcm { samples: std::sync::Arc::new(samples), rate: 24000, channels: 1 }
+    Pcm { samples, rate: 24000, channels: 1 }
 }
 
 /// Streaming servers send WAV before they know its length, with `0xFFFFFFFF` as the RIFF and data

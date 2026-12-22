@@ -1,8 +1,8 @@
 //! Audio: decode to PCM, play through the platform's output, draw a waveform.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -14,6 +14,11 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::canvas::{Canvas, Line as CLine};
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::units::{Time, TimeBase};
 
 use super::{ACCENT, ItemView, Keys, fmt_bytes};
 use crate::item::fmt_time;
@@ -21,97 +26,242 @@ use crate::launch::which;
 
 const PEAK_BUCKETS: usize = 4096;
 
-#[derive(Clone)]
+/// Interleaved samples.
 pub struct Pcm {
-    pub samples: Arc<Vec<f32>>,
+    pub samples: Vec<f32>,
     pub rate: u32,
     pub channels: u16,
 }
 
-impl Pcm {
-    pub fn duration(&self) -> f64 {
-        self.samples.len() as f64 / (self.rate as f64 * self.channels as f64)
-    }
-
-    /// Max absolute amplitude per bucket, normalised so the loudest bucket is 1.0.
-    fn peaks(&self, buckets: usize) -> Vec<f32> {
-        let ch = self.channels as usize;
-        let frames = self.samples.len() / ch;
-        let per = frames.div_ceil(buckets).max(1);
-        let raw: Vec<f32> = self.samples.chunks(per * ch).map(|c| c.iter().fold(0f32, |m, s| m.max(s.abs()))).collect();
-        let top = raw.iter().copied().fold(f32::EPSILON, f32::max);
-        raw.into_iter().map(|p| p / top).collect()
-    }
-}
-
-/// Pure-Rust decode first; ffmpeg covers what symphonia can't (opus, audio tracks inside video).
-pub fn decode(path: &Path) -> Result<Pcm> {
-    decode_symphonia(path).or_else(|e| if which("ffmpeg").is_some() { decode_ffmpeg(path) } else { Err(e) })
-}
-
 /// Decodes audio held in memory, such as a speech endpoint's response; `ext` hints the format.
 pub fn decode_bytes(bytes: Vec<u8>, ext: &str) -> Result<Pcm> {
-    decode_source(Box::new(std::io::Cursor::new(bytes)), Some(ext))
-}
-
-fn decode_symphonia(path: &Path) -> Result<Pcm> {
-    decode_source(Box::new(std::fs::File::open(path)?), path.extension().and_then(|e| e.to_str()))
-}
-
-fn decode_source(source: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>) -> Result<Pcm> {
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::errors::Error;
-    use symphonia::core::formats::TrackType;
-    use symphonia::core::formats::probe::Hint;
-    use symphonia::core::io::MediaSourceStream;
-
-    let mss = MediaSourceStream::new(source, Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = ext {
-        hint.with_extension(ext);
+    let mut decoder = Native::new(Box::new(std::io::Cursor::new(bytes)), Some(ext))?;
+    let mut all = decoder.next()?.context("no audio decoded")?;
+    while let Some(pcm) = decoder.next()? {
+        all.samples.extend(pcm.samples);
     }
-    let mut format = symphonia::default::get_probe().probe(&hint, mss, Default::default(), Default::default())?;
-    let track = format.default_track(TrackType::Audio).context("no audio track")?;
-    let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("no audio parameters")?;
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
-    let track_id = track.id;
+    Ok(all)
+}
 
-    let (mut samples, mut rate, mut channels) = (Vec::new(), 0, 0);
-    let mut chunk: Vec<f32> = Vec::new();
-    while let Some(packet) = format.next_packet()? {
-        if packet.track_id != track_id {
-            continue;
+/// An audio file, or a video's soundtrack. Decoded as it plays, so its length costs no memory.
+#[derive(Clone)]
+pub struct Clip {
+    path: PathBuf,
+    rate: u32,
+    channels: u16,
+    duration: f64,
+    ffmpeg: bool,
+}
+
+impl Clip {
+    /// Reads a file through once for its length and waveform. Pure-Rust decode first; ffmpeg covers
+    /// what symphonia can't (opus, audio tracks inside video).
+    pub fn scan(path: &Path) -> Result<(Self, Vec<f32>)> {
+        Self::scan_with(path, false)
+            .or_else(|e| if which("ffmpeg").is_some() { Self::scan_with(path, true) } else { Err(e) })
+    }
+
+    fn scan_with(path: &Path, ffmpeg: bool) -> Result<(Self, Vec<f32>)> {
+        let mut decoder = Decoder::open(path, ffmpeg, 0.0)?;
+        let (mut frames, mut rate, mut channels, mut peaks) = (0, 0, 0, Peaks::default());
+        while let Some(pcm) = decoder.next()? {
+            (rate, channels) = (pcm.rate, pcm.channels);
+            frames += pcm.samples.len() / channels as usize;
+            peaks.add(&pcm);
         }
-        match decoder.decode(&packet) {
-            Ok(buf) => {
-                rate = buf.spec().rate();
-                channels = buf.spec().channels().count() as u16;
-                chunk.resize(buf.samples_interleaved(), 0.0);
-                buf.copy_to_slice_interleaved(&mut chunk);
-                samples.extend_from_slice(&chunk);
+        if frames == 0 {
+            bail!("no audio decoded");
+        }
+        let duration = frames as f64 / rate as f64;
+        Ok((Self { path: path.to_path_buf(), rate, channels, duration, ffmpeg }, peaks.normalised()))
+    }
+
+    pub fn soundtrack(video: &Path, duration: f64) -> Self {
+        Self { path: video.to_path_buf(), rate: FFMPEG_RATE, channels: FFMPEG_CHANNELS, duration, ffmpeg: true }
+    }
+
+    /// Decodes from `at` seconds on, until the end or until `sink` returns false.
+    fn feed(&self, at: f64, mut sink: impl FnMut(Vec<f32>) -> bool) {
+        let Ok(mut decoder) = Decoder::open(&self.path, self.ffmpeg, at) else { return };
+        while let Ok(Some(pcm)) = decoder.next() {
+            if !sink(pcm.samples) {
+                return;
             }
-            Err(Error::DecodeError(_)) => {}
-            Err(e) => return Err(e.into()),
         }
     }
-    if samples.is_empty() || rate == 0 {
-        bail!("no audio decoded");
-    }
-    Ok(Pcm { samples: Arc::new(samples), rate, channels })
 }
 
-pub fn decode_ffmpeg(path: &Path) -> Result<Pcm> {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-vn", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
-        .stdin(Stdio::null())
-        .output()?;
-    if !out.status.success() || out.stdout.is_empty() {
-        bail!("ffmpeg could not decode audio: {}", String::from_utf8_lossy(&out.stderr).trim());
+/// The loudest sample of each stretch of audio, in at most twice `PEAK_BUCKETS` stretches: they double
+/// in length whenever there would be more.
+struct Peaks {
+    values: Vec<f32>,
+    stretch: usize,
+    peak: f32,
+    frames: usize,
+}
+
+impl Default for Peaks {
+    fn default() -> Self {
+        Self { values: Vec::new(), stretch: 1, peak: 0.0, frames: 0 }
     }
-    let samples = out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-    Ok(Pcm { samples: Arc::new(samples), rate: 48000, channels: 2 })
+}
+
+impl Peaks {
+    fn add(&mut self, pcm: &Pcm) {
+        let channels = pcm.channels as usize;
+        let mut rest = &pcm.samples[..];
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(((self.stretch - self.frames) * channels).min(rest.len()));
+            self.peak = now.iter().fold(self.peak, |m, s| m.max(s.abs()));
+            self.frames += now.len() / channels;
+            rest = later;
+            if self.frames == self.stretch {
+                self.values.push(self.peak);
+                (self.peak, self.frames) = (0.0, 0);
+            }
+            if self.values.len() == 2 * PEAK_BUCKETS {
+                self.values = self.values.chunks(2).map(|c| c[0].max(c[1])).collect();
+                self.stretch *= 2;
+            }
+        }
+    }
+
+    /// Scaled so the loudest is 1.0.
+    fn normalised(mut self) -> Vec<f32> {
+        if self.frames > 0 {
+            self.values.push(self.peak);
+        }
+        let top = self.values.iter().copied().fold(f32::EPSILON, f32::max);
+        self.values.into_iter().map(|p| p / top).collect()
+    }
+}
+
+enum Decoder {
+    Native(Native),
+    Ffmpeg(Ffmpeg),
+}
+
+impl Decoder {
+    fn open(path: &Path, ffmpeg: bool, at: f64) -> Result<Self> {
+        if ffmpeg {
+            return Ok(Self::Ffmpeg(Ffmpeg::open(path, at)?));
+        }
+        let open = || Native::new(Box::new(std::fs::File::open(path)?), path.extension().and_then(|e| e.to_str()));
+        let mut native = open()?;
+        if at > 0.0 && native.seek(at).is_err() {
+            native = open()?;
+            native.skip = at;
+        }
+        Ok(Self::Native(native))
+    }
+
+    /// The next stretch of audio; `None` at the end.
+    fn next(&mut self) -> Result<Option<Pcm>> {
+        match self {
+            Self::Native(d) => d.next(),
+            Self::Ffmpeg(d) => d.next(),
+        }
+    }
+}
+
+struct Native {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track: u32,
+    time_base: Option<TimeBase>,
+    /// Seconds still to drop, after a seek that landed early.
+    skip: f64,
+}
+
+impl Native {
+    fn new(source: Box<dyn MediaSource>, ext: Option<&str>) -> Result<Self> {
+        let mss = MediaSourceStream::new(source, Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = ext {
+            hint.with_extension(ext);
+        }
+        let format = symphonia::default::get_probe().probe(&hint, mss, Default::default(), Default::default())?;
+        let track = format.default_track(TrackType::Audio).context("no audio track")?;
+        let params = track.codec_params.as_ref().and_then(|p| p.audio()).context("no audio parameters")?;
+        let decoder = symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default())?;
+        let (track, time_base) = (track.id, track.time_base);
+        Ok(Self { format, decoder, track, time_base, skip: 0.0 })
+    }
+
+    fn seek(&mut self, at: f64) -> Result<()> {
+        let time = Time::try_from_secs_f64(at).context("position out of range")?;
+        let to = self.format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track) })?;
+        self.decoder.reset();
+        let secs = |ts| self.time_base.and_then(|b| b.calc_time(ts)).map(|t| t.as_secs_f64());
+        self.skip = (at - secs(to.actual_ts).context("no time base")?).max(0.0);
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Pcm>> {
+        while let Some(packet) = self.format.next_packet()? {
+            if packet.track_id != self.track {
+                continue;
+            }
+            let buf = match self.decoder.decode(&packet) {
+                Ok(buf) => buf,
+                Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let (rate, channels) = (buf.spec().rate(), buf.spec().channels().count() as u16);
+            let mut samples = vec![0.0; buf.samples_interleaved()];
+            buf.copy_to_slice_interleaved(&mut samples);
+            if self.skip > 0.0 {
+                let drop = ((self.skip * rate as f64).round() as usize * channels as usize).min(samples.len());
+                samples.drain(..drop);
+                self.skip -= (drop / channels.max(1) as usize) as f64 / rate as f64;
+                if samples.is_empty() {
+                    continue;
+                }
+                self.skip = 0.0;
+            }
+            if !samples.is_empty() {
+                return Ok(Some(Pcm { samples, rate, channels }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+const FFMPEG_RATE: u32 = 48_000;
+const FFMPEG_CHANNELS: u16 = 2;
+
+struct Ffmpeg {
+    child: Child,
+    out: ChildStdout,
+}
+
+impl Ffmpeg {
+    fn open(path: &Path, at: f64) -> Result<Self> {
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
+            .arg(path)
+            .args(["-vn", "-f", "f32le", "-ac", &FFMPEG_CHANNELS.to_string(), "-ar", &FFMPEG_RATE.to_string(), "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child.stdout.take().context("ffmpeg stdout")?;
+        Ok(Self { child, out })
+    }
+
+    fn next(&mut self) -> Result<Option<Pcm>> {
+        let mut bytes = Vec::new();
+        self.out.by_ref().take(64 << 10).read_to_end(&mut bytes)?;
+        let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        Ok((!samples.is_empty()).then_some(Pcm { samples, rate: FFMPEG_RATE, channels: FFMPEG_CHANNELS }))
+    }
+}
+
+impl Drop for Ffmpeg {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 // ── playback ────────────────────────────────────────────────────────────────
@@ -200,9 +350,9 @@ fn to_stream_format(pcm: &Pcm) -> Vec<f32> {
 }
 
 /// Position is tracked by wall clock; pause and seek restart output at an offset,
-/// which keeps every backend down to "play these samples from here, or stop".
+/// which keeps every backend down to "play this from here, or stop".
 pub struct Player {
-    pcm: Pcm,
+    clip: Clip,
     offset: f64,
     started: Option<Instant>,
     out: Option<backend::Output>,
@@ -210,12 +360,12 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(pcm: Pcm) -> Self {
-        Self { pcm, offset: 0.0, started: None, out: None, error: None }
+    pub fn new(clip: Clip) -> Self {
+        Self { clip, offset: 0.0, started: None, out: None, error: None }
     }
 
     pub fn duration(&self) -> f64 {
-        self.pcm.duration()
+        self.clip.duration
     }
 
     pub fn playing(&self) -> bool {
@@ -231,8 +381,7 @@ impl Player {
         if self.position() >= self.duration() - 0.05 {
             self.offset = 0.0;
         }
-        let frame = (self.offset * self.pcm.rate as f64) as usize;
-        match backend::Output::start(&self.pcm, frame * self.pcm.channels as usize) {
+        match backend::Output::start(&self.clip, self.offset) {
             Ok(out) => {
                 self.out = Some(out);
                 self.started = Some(Instant::now());
@@ -261,12 +410,16 @@ impl Player {
         }
     }
 
-    /// Returns true while the playhead moves.
+    /// Returns true when the playhead moved or playback ended.
     pub fn tick(&mut self) -> bool {
-        if self.playing() && self.position() >= self.duration() {
+        let was_playing = self.playing();
+        if was_playing && self.position() >= self.duration() {
             self.pause();
+        } else if let Some(e) = self.out.as_mut().and_then(backend::Output::failure) {
+            self.pause();
+            self.error = Some(e);
         }
-        self.playing()
+        was_playing
     }
 }
 
@@ -279,14 +432,17 @@ pub fn linux_player() -> Option<&'static str> {
 #[cfg(target_os = "linux")]
 mod backend {
     //! Pipes raw f32 samples to whichever player the system has; no ALSA headers needed to build.
+    use std::io::ErrorKind;
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
 
-    use super::Pcm;
+    use super::Clip;
 
-    fn spawn(rate: u32, channels: u16) -> Result<(Child, ChildStdin)> {
+    fn spawn(rate: u32, channels: u16) -> Result<(Child, ChildStdin, &'static str)> {
         let (r, c) = (rate.to_string(), channels.to_string());
         let layout = if channels == 1 { "mono" } else { "stereo" };
         let candidates: [(&str, Vec<&str>); 4] = [
@@ -305,31 +461,42 @@ mod backend {
         let mut child =
             Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
-        Ok((child, stdin))
+        Ok((child, stdin, cmd))
     }
 
-    pub struct Output(Child);
+    /// A player that takes no audio for this long has stalled, usually on a sound server that
+    /// stopped responding; without a limit, speech would wait on it forever.
+    const STALL: Duration = Duration::from_secs(3);
+    const SERVER_HINT: &str = "is the sound server running? (check `pactl info`)";
+
+    fn bytes(samples: &[f32]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    pub struct Output {
+        child: Child,
+        player: &'static str,
+    }
 
     impl Output {
-        pub fn start(pcm: &Pcm, from: usize) -> Result<Self> {
-            let (child, mut stdin) = spawn(pcm.rate, pcm.channels)?;
-            let samples = pcm.samples.clone();
-            std::thread::spawn(move || {
-                for chunk in samples[from.min(samples.len())..].chunks(8192) {
-                    let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                    if stdin.write_all(&bytes).is_err() {
-                        break;
-                    }
-                }
-            });
-            Ok(Self(child))
+        pub fn start(clip: &Clip, at: f64) -> Result<Self> {
+            let (child, mut stdin, player) = spawn(clip.rate, clip.channels)?;
+            let clip = clip.clone();
+            std::thread::spawn(move || clip.feed(at, |samples| stdin.write_all(&bytes(&samples)).is_ok()));
+            Ok(Self { child, player })
+        }
+
+        /// Why the player gave up, if it did.
+        pub fn failure(&mut self) -> Option<String> {
+            let status = self.child.try_wait().ok()??;
+            (!status.success()).then(|| format!("{} exited: {SERVER_HINT}", self.player))
         }
     }
 
     impl Drop for Output {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
@@ -337,25 +504,46 @@ mod backend {
     pub struct Sink {
         child: Child,
         stdin: Option<ChildStdin>,
+        player: &'static str,
     }
 
     impl Sink {
         pub fn open(rate: u32, channels: u16) -> Result<Self> {
-            let (child, stdin) = spawn(rate, channels)?;
-            Ok(Self { child, stdin: Some(stdin) })
+            let (child, stdin, player) = spawn(rate, channels)?;
+            // SAFETY: fcntl on a pipe this struct owns.
+            unsafe {
+                let fd = stdin.as_raw_fd();
+                libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+            }
+            Ok(Self { child, stdin: Some(stdin), player })
         }
 
         pub fn write(&mut self, samples: &[f32]) -> Result<()> {
-            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            self.stdin.as_mut().context("output closed")?.write_all(&bytes)?;
+            let bytes = bytes(samples);
+            let stdin = self.stdin.as_mut().context("output closed")?;
+            let (mut rest, mut progress) = (&bytes[..], Instant::now());
+            while !rest.is_empty() {
+                match stdin.write(rest) {
+                    Ok(n) => (rest, progress) = (&rest[n..], Instant::now()),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && progress.elapsed() < STALL => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        bail!("{} stopped taking audio: {SERVER_HINT}", self.player)
+                    }
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => bail!("{} exited: {SERVER_HINT}", self.player),
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Ok(())
         }
 
         /// Ends the input; the player exits once it has played the rest.
         pub fn drain(&mut self, keep_going: &dyn Fn() -> bool) {
             self.stdin = None;
-            while keep_going() && matches!(self.child.try_wait(), Ok(None)) {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            let deadline = Instant::now() + STALL;
+            while keep_going() && Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -372,49 +560,106 @@ mod backend {
 mod backend {
     //! Native output (CoreAudio, WASAPI) via rodio.
     use std::num::NonZero;
+    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::time::Duration;
 
     use anyhow::{Context, Result};
     use rodio::buffer::SamplesBuffer;
-    use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+    use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 
-    use super::Pcm;
+    use super::Clip;
 
     pub struct Output {
         player: Player,
         _sink: MixerDeviceSink,
-        channels: NonZero<u16>,
-        rate: NonZero<u32>,
     }
 
     impl Output {
-        pub fn start(pcm: &Pcm, from: usize) -> Result<Self> {
+        fn open() -> Result<Self> {
             let mut sink = DeviceSinkBuilder::open_default_sink().context("no audio output device")?;
             sink.log_on_drop(false);
-            let player = Player::connect_new(sink.mixer());
-            let channels = NonZero::new(pcm.channels).context("zero channels")?;
-            let rate = NonZero::new(pcm.rate).context("zero sample rate")?;
-            player.append(SamplesBuffer::new(channels, rate, pcm.samples[from.min(pcm.samples.len())..].to_vec()));
-            Ok(Self { player, _sink: sink, channels, rate })
+            Ok(Self { player: Player::connect_new(sink.mixer()), _sink: sink })
+        }
+
+        pub fn start(clip: &Clip, at: f64) -> Result<Self> {
+            let out = Self::open()?;
+            let (channels, rate) = spec(clip.rate, clip.channels)?;
+            let (tx, rx) = sync_channel(8);
+            let clip = clip.clone();
+            std::thread::spawn(move || clip.feed(at, |samples| tx.send(samples).is_ok()));
+            out.player.append(Fed { rx, now: Vec::new().into_iter(), channels, rate });
+            Ok(out)
+        }
+
+        pub fn failure(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    fn spec(rate: u32, channels: u16) -> Result<(ChannelCount, SampleRate)> {
+        Ok((NonZero::new(channels).context("zero channels")?, NonZero::new(rate).context("zero sample rate")?))
+    }
+
+    /// Audio that arrives from a decoding thread as it plays.
+    struct Fed {
+        rx: Receiver<Vec<f32>>,
+        now: std::vec::IntoIter<f32>,
+        channels: ChannelCount,
+        rate: SampleRate,
+    }
+
+    impl Iterator for Fed {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            loop {
+                if let Some(sample) = self.now.next() {
+                    return Some(sample);
+                }
+                self.now = self.rx.recv().ok()?.into_iter();
+            }
+        }
+    }
+
+    impl Source for Fed {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
         }
     }
 
     /// Output fed as audio becomes available.
-    pub struct Sink(Output);
+    pub struct Sink {
+        out: Output,
+        channels: ChannelCount,
+        rate: SampleRate,
+    }
 
     impl Sink {
         pub fn open(rate: u32, channels: u16) -> Result<Self> {
-            Output::start(&Pcm { samples: Default::default(), rate, channels }, 0).map(Self)
+            let (channels, rate) = spec(rate, channels)?;
+            Ok(Self { out: Output::open()?, channels, rate })
         }
 
         pub fn write(&mut self, samples: &[f32]) -> Result<()> {
-            let (ch, rate) = (self.0.channels, self.0.rate);
-            self.0.player.append(SamplesBuffer::new(ch, rate, samples.to_vec()));
+            self.out.player.append(SamplesBuffer::new(self.channels, self.rate, samples.to_vec()));
             Ok(())
         }
 
         pub fn drain(&mut self, keep_going: &dyn Fn() -> bool) {
-            while keep_going() && !self.0.player.empty() {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+            while keep_going() && !self.out.player.empty() {
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -436,16 +681,15 @@ pub struct AudioView {
 }
 
 impl AudioView {
-    pub fn new(path: PathBuf, pcm: Pcm, at: Option<f64>) -> Self {
-        let peaks = pcm.peaks(PEAK_BUCKETS);
+    pub fn new(path: PathBuf, clip: Clip, peaks: Vec<f32>, at: Option<f64>) -> Self {
         let size = std::fs::metadata(&path).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-        let ch = match pcm.channels {
+        let ch = match clip.channels {
             1 => "mono".to_string(),
             2 => "stereo".to_string(),
             n => format!("{n} ch"),
         };
-        let info = format!("{} · {:.1} kHz · {ch} · {size}", fmt_time(pcm.duration()), pcm.rate as f64 / 1000.0);
-        let mut player = Player::new(pcm);
+        let info = format!("{} · {:.1} kHz · {ch} · {size}", fmt_time(clip.duration), clip.rate as f64 / 1000.0);
+        let mut player = Player::new(clip);
         if let Some(t) = at {
             player.seek(t);
         }
@@ -542,9 +786,43 @@ mod tests {
 
     #[test]
     fn clips_become_mono_at_the_stream_rate() {
-        let stereo_48k = Pcm { samples: Arc::new([0.5, -0.5, 1.0, 1.0].repeat(4800)), rate: 48000, channels: 2 };
+        let stereo_48k = Pcm { samples: [0.5, -0.5, 1.0, 1.0].repeat(4800), rate: 48000, channels: 2 };
         let out = to_stream_format(&stereo_48k);
         assert_eq!(out.len(), 4800);
         assert!(out.iter().all(|s| (0.0..=1.0).contains(s)));
+    }
+
+    /// A mono WAV that climbs from 0 to 1, so every sample tells its position.
+    fn ramp(frames: usize) -> PathBuf {
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        let data = (frames * 2) as u32;
+        wav[4..8].copy_from_slice(&(36 + data).to_le_bytes());
+        for v in [8000u32, 16000, 0x0010_0002] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(data.to_le_bytes());
+        wav.extend((0..frames).flat_map(|i| ((i * 32767 / frames) as i16).to_le_bytes()));
+        let path = std::env::temp_dir().join(format!("lightbox-ramp-{}-{frames}.wav", std::process::id()));
+        std::fs::write(&path, wav).unwrap();
+        path
+    }
+
+    #[test]
+    fn clips_are_measured_and_played_from_any_point() {
+        let path = ramp(40_000);
+        let (clip, peaks) = Clip::scan(&path).unwrap();
+        assert_eq!((clip.duration, clip.rate, clip.channels), (5.0, 8000, 1));
+        assert!(peaks.len() >= PEAK_BUCKETS && peaks.len() <= 2 * PEAK_BUCKETS);
+        assert!(peaks.is_sorted() && peaks.last() == Some(&1.0));
+
+        let mut rest = Vec::new();
+        clip.feed(3.0, |samples| {
+            rest.extend(samples);
+            true
+        });
+        assert_eq!(rest.len(), 16_000);
+        assert!((rest[0] - 0.6).abs() < 0.001);
+        std::fs::remove_file(&path).unwrap();
     }
 }

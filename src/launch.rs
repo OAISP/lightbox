@@ -78,6 +78,11 @@ impl Terminal {
     }
 }
 
+/// `LIGHTBOX_AUTOSPLIT=always`: split when media arrives, even if that means the focused tab.
+pub fn split_always() -> bool {
+    var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "always")
+}
+
 /// Makes sure a pane is showing `project`'s items, splitting the current terminal when that is safe.
 pub fn ensure_pane(project: &Path, trigger: Trigger) -> PaneState {
     if pane_alive(project) {
@@ -91,7 +96,7 @@ pub fn ensure_pane(project: &Path, trigger: Trigger) -> PaneState {
         (Trigger::Prompt, true) => return PaneState::Manual,
         (Trigger::Prompt, false) if !wants_pane_on_prompt(project) => return PaneState::Manual,
         // In a project that has used lightbox, wait for the prompt rather than split whichever tab is focused.
-        (Trigger::Media, false) if used_before(project) => return PaneState::Deferred,
+        (Trigger::Media, false) if used_before(project) && !split_always() => return PaneState::Deferred,
         _ => {}
     }
     if recently_attempted(project) {

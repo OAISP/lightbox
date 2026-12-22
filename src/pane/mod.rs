@@ -10,20 +10,23 @@ pub use audio::{Pcm, Stream, decode_bytes};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use image::DynamicImage;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Widget};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{FilterType, Resize, StatefulImage};
+use ratatui_image::{FilterType, Resize, ResizeEncodeRender, StatefulImage};
 
 use crate::feedback::{self, Feedback, Verdict};
 use crate::item::{Item, Kind};
@@ -61,20 +64,25 @@ pub trait ItemView {
 }
 
 enum Loaded {
-    Visual(visual::Decoded),
-    Audio(audio::Pcm),
+    View(Box<dyn ItemView + Send>),
+    Audio(audio::Clip, Vec<f32>),
     Video(video::Loaded),
 }
 
-fn load(item: &Item) -> Result<Loaded> {
+/// Does everything slow about showing `item`, up to encoding images for `area`.
+fn load(item: &Item, picker: &Picker, area: Size) -> Result<Loaded> {
     let first = item.paths.first().ok_or_else(|| anyhow!("no paths"))?;
     Ok(match item.kind {
-        Kind::Image => Loaded::Visual(visual::Decoded::Frames(visual::decode_frames(first)?)),
+        Kind::Image => Loaded::View(visual::view(first.clone(), picker, area)?),
         Kind::Compare => {
-            Loaded::Visual(visual::Decoded::Pair(visual::open(&item.paths[0])?, visual::open(&item.paths[1])?))
+            let second = item.paths.get(1).ok_or_else(|| anyhow!("nothing to compare with"))?;
+            Loaded::View(Box::new(visual::CompareView::open([first.clone(), second.clone()], picker, area)?))
         }
-        Kind::Gallery => Loaded::Visual(visual::Decoded::Many(visual::decode_many(&item.paths))),
-        Kind::Audio => Loaded::Audio(audio::decode(first)?),
+        Kind::Gallery => Loaded::View(Box::new(visual::GalleryView::open(&item.paths, picker, area))),
+        Kind::Audio => {
+            let (clip, peaks) = audio::Clip::scan(first)?;
+            Loaded::Audio(clip, peaks)
+        }
         Kind::Video => Loaded::Video(video::load(first, item.at.unwrap_or(0.0))?),
     })
 }
@@ -82,14 +90,8 @@ fn load(item: &Item) -> Result<Loaded> {
 fn build(item: &Item, loaded: Loaded, picker: &Picker) -> Box<dyn ItemView> {
     let first = item.paths[0].clone();
     match loaded {
-        Loaded::Visual(visual::Decoded::Frames(frames)) => Box::new(visual::ImageView::new(first, frames, picker)),
-        Loaded::Visual(visual::Decoded::Pair(a, b)) => {
-            Box::new(visual::CompareView::new([first, item.paths[1].clone()], a, b, picker))
-        }
-        Loaded::Visual(visual::Decoded::Many(images)) => {
-            Box::new(visual::GalleryView::new(images, item.paths.len(), picker))
-        }
-        Loaded::Audio(pcm) => Box::new(audio::AudioView::new(first, pcm, item.at)),
+        Loaded::View(view) => view,
+        Loaded::Audio(clip, peaks) => Box::new(audio::AudioView::new(first, clip, peaks, item.at)),
         Loaded::Video(v) => Box::new(video::VideoView::new(first, v, item.at.unwrap_or(0.0), picker)),
     }
 }
@@ -121,10 +123,19 @@ struct App {
     /// The agent's terminal session; the pane closes when it ends.
     watch: Option<u32>,
     quit_by_user: bool,
+    /// The terminal's size.
+    screen: Size,
 }
 
 pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
+    // Left to adapt, glibc keeps hundreds of MB of freed image buffers instead of returning them.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+    }
     let mut terminal = ratatui::init();
+    // Without it, a pasted line break would submit the comment and the rest would run as keys.
+    let _ = crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     // Claim and draw the pane before detection, which waits up to 2 s where the terminal doesn't answer.
     queue::touch_heartbeat(&scope);
     queue::compact();
@@ -135,36 +146,21 @@ pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
         queue::Scope::Project(p) => feedback::all(p),
         queue::Scope::All => Vec::new(),
     };
-    let mut app = App {
-        picker: Picker::halfblocks(),
-        scope,
-        input: None,
-        reviews,
-        watch,
-        quit_by_user: false,
-        help: false,
-        reader,
-        sel: 0,
-        items,
-        follow: true,
-        unseen: 0,
-        slot: Slot::Empty,
-        flash: None,
-        needs_clear: false,
-        list: None,
-    };
+    let mut app = App::new(scope, reader, items, reviews, watch);
     if let Some(last) = app.items.len().checked_sub(1) {
-        app.select(app.set_range(last).start);
+        app.sel = app.set_range(last).start;
     }
     terminal.draw(|f| app.draw(f))?;
     app.picker = detect_graphics();
     write_status(&app.picker, &app.scope);
+    app.select(app.sel);
     let result = app.run(&mut terminal);
     queue::clear_heartbeat(&app.scope);
     // Remembered so the next prompt doesn't reopen a pane the user closed, until new media arrives.
     if app.quit_by_user && matches!(app.scope, queue::Scope::Project(_)) {
         let _ = std::fs::write(app.scope.file("closed"), queue::now_millis().to_string());
     }
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -219,6 +215,34 @@ fn parse_protocol(s: &str) -> Option<ProtocolType> {
 }
 
 impl App {
+    fn new(
+        scope: queue::Scope,
+        reader: queue::Reader,
+        items: Vec<Item>,
+        reviews: Vec<Feedback>,
+        watch: Option<u32>,
+    ) -> Self {
+        App {
+            picker: Picker::halfblocks(),
+            scope,
+            input: None,
+            reviews,
+            watch,
+            quit_by_user: false,
+            help: false,
+            reader,
+            sel: 0,
+            items,
+            follow: true,
+            unseen: 0,
+            slot: Slot::Empty,
+            flash: None,
+            needs_clear: false,
+            list: None,
+            screen: Size::default(),
+        }
+    }
+
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let (mut last_poll, mut last_beat) = (Instant::now() - POLL_EVERY, Instant::now() - Duration::from_secs(1));
         let mut dirty = true;
@@ -257,13 +281,20 @@ impl App {
                 crossterm::execute!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate)?;
                 dirty = false;
             }
-            if event::poll(FRAME)? {
+            // Everything waiting is handled before the next draw, so held keys can't fall behind.
+            let mut wait = FRAME;
+            while event::poll(wait)? {
+                wait = Duration::ZERO;
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
                         if !self.on_key(k.code, k.modifiers) {
                             self.quit_by_user = true;
                             return Ok(());
                         }
+                        dirty = true;
+                    }
+                    Event::Paste(text) => {
+                        self.paste(&text);
                         dirty = true;
                     }
                     Event::Resize(..) => {
@@ -284,11 +315,13 @@ impl App {
         }
         let added = new.len();
         self.items.extend(new);
-        let overflow = self.items.len().saturating_sub(BACKLOG * 4);
+        // The item on screen stays, so a verdict can't land on another one.
+        let overflow = self.items.len().saturating_sub(BACKLOG * 4).min(self.sel);
         self.items.drain(..overflow);
         self.sel = self.sel.saturating_sub(overflow);
         self.list = self.list.map(|c| c.saturating_sub(overflow));
-        if self.follow || matches!(self.slot, Slot::Empty) {
+        // A comment being typed belongs to the item on screen.
+        if self.input.is_none() && (self.follow || matches!(self.slot, Slot::Empty)) {
             // Open a new set at its first item so the user steps forward through it.
             let last = self.items.len() - 1;
             self.select(self.set_range(last).start);
@@ -312,8 +345,10 @@ impl App {
             self.unseen = 0;
         }
         let (tx, rx) = channel();
+        let picker = self.picker.clone();
+        let area = rows(note(&item).as_ref(), Rect::from((Position::ORIGIN, self.screen)))[3].as_size();
         std::thread::spawn(move || {
-            let _ = tx.send(load(&item));
+            let _ = tx.send(load(&item, &picker, area));
         });
         self.slot = Slot::Loading(rx);
     }
@@ -346,7 +381,8 @@ impl App {
 
     /// Returns false to quit.
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        // Windows reports AltGr as Ctrl+Alt.
+        let ctrl = mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT);
         if let Some(text) = &mut self.input {
             match code {
                 KeyCode::Enter => {
@@ -361,10 +397,18 @@ impl App {
                 KeyCode::Backspace => {
                     text.pop();
                 }
-                KeyCode::Char(ch) => text.push(ch),
+                KeyCode::Char('u') if ctrl => text.clear(),
+                KeyCode::Char('w') if ctrl => {
+                    let kept = text.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    text.truncate(kept);
+                }
+                KeyCode::Char(ch) if !ctrl => text.push(ch),
                 _ => {}
             }
             return true;
+        }
+        if ctrl && code == KeyCode::Char('c') {
+            return false;
         }
         if std::mem::take(&mut self.help) {
             self.needs_clear = true;
@@ -386,7 +430,6 @@ impl App {
                 self.help = true;
                 self.needs_clear = true;
             }
-            KeyCode::Char('c') if ctrl => return false,
             KeyCode::Char('a') => self.review(Verdict::Approved, None),
             KeyCode::Char('x') => self.review(Verdict::Rejected, None),
             KeyCode::Char('c') if !self.items.is_empty() => self.input = Some(String::new()),
@@ -418,6 +461,14 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Pasted text goes into the comment being typed, on one line; elsewhere it means nothing.
+    fn paste(&mut self, text: &str) {
+        if let Some(input) = &mut self.input {
+            let lines: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect();
+            input.push_str(&lines.join(" "));
+        }
     }
 
     fn list_key(&mut self, code: KeyCode, cursor: usize) -> bool {
@@ -499,18 +550,10 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        let note = self.items.get(self.sel).and_then(|it| it.note.clone()).filter(|_| self.list.is_none());
-        let note_h = note.as_deref().map_or(0, |n| wrapped_height(n, f.area().width.saturating_sub(4)).min(6));
-        let [head, info, note_area, body, foot] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(note_h),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
+        self.screen = f.area().as_size();
+        let note = self.items.get(self.sel).filter(|_| self.list.is_none()).and_then(note);
+        let [head, info, note_area, body, foot] = rows(note.as_ref(), f.area());
         f.render_widget(self.header(head.width), head);
-        let body = body.inner(ratatui::layout::Margin::new(1, 0));
         if self.help {
             f.render_widget(Paragraph::new(self.help_text()).wrap(ratatui::widgets::Wrap { trim: false }), body);
             f.render_widget(Line::from(" any key closes help").fg(DIM), foot);
@@ -527,21 +570,20 @@ impl App {
             return;
         }
         if let Some(n) = note {
-            let area = note_area.inner(ratatui::layout::Margin::new(1, 0));
-            f.render_widget(Paragraph::new(n).fg(Color::White).wrap(ratatui::widgets::Wrap { trim: true }), area);
+            f.render_widget(n, note_area);
         }
         let pos = match self.items.get(self.sel).map(|_| self.set_range(self.sel)) {
             Some(set) if set.len() > 1 => format!("set {}/{} · ", self.sel - set.start + 1, set.len()),
             _ => String::new(),
         };
         match &mut self.slot {
-            Slot::Empty => {
+            Slot::Empty if self.items.is_empty() => {
                 f.render_widget(
                     Paragraph::new(empty_text()).fg(DIM).wrap(ratatui::widgets::Wrap { trim: false }),
                     body,
                 );
             }
-            Slot::Loading(_) => f.render_widget(Paragraph::new(" loading…").fg(DIM), body),
+            Slot::Empty | Slot::Loading(_) => f.render_widget(Paragraph::new(" loading…").fg(DIM), body),
             Slot::Failed(e) => {
                 let msg = format!(" ⚠ {e}\n\n o  open externally");
                 f.render_widget(
@@ -707,9 +749,32 @@ fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-fn wrapped_height(text: &str, width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    text.lines().map(|l| l.chars().count().div_ceil(w).max(1) as u16).sum()
+fn note(it: &Item) -> Option<Paragraph<'static>> {
+    let text = it.note.clone()?;
+    Some(Paragraph::new(text).fg(Color::White).wrap(ratatui::widgets::Wrap { trim: true }))
+}
+
+/// Header, info, note, the item itself, and footer.
+fn rows(note: Option<&Paragraph>, area: Rect) -> [Rect; 5] {
+    let margin = ratatui::layout::Margin::new(1, 0);
+    let note_h = note.map_or(0, |n| wrapped_height(n, area.inner(margin).width, 6));
+    let heights = [
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(note_h),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ];
+    let [head, info, note, body, foot] = Layout::vertical(heights).areas(area);
+    [head, info, note.inner(margin), body.inner(margin), foot]
+}
+
+/// Rows a paragraph fills at `width`, up to `max`. Counted from a render, since word breaks and
+/// double-width characters make it more than characters over columns.
+fn wrapped_height(p: &Paragraph, width: u16, max: u16) -> u16 {
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, max));
+    p.render(buf.area, &mut buf);
+    (0..max).rfind(|&y| (0..width).any(|x| buf[(x, y)].symbol() != " ")).map_or(0, |y| y + 1)
 }
 
 fn ago(batch_ms: u64) -> String {
@@ -724,9 +789,37 @@ fn ago(batch_ms: u64) -> String {
     }
 }
 
+/// Threads for work that can be split, few enough to leave the machine responsive.
+pub const WORKERS: usize = 4;
+
+/// `f(0)` to `f(n - 1)`, in order, computed on a few threads.
+pub fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let work = || std::iter::from_fn(|| Some(next.fetch_add(1, Relaxed)).filter(|i| *i < n)).map(|i| (i, f(i)));
+    let mut done: Vec<(usize, T)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..WORKERS.min(n)).map(|_| s.spawn(|| work().collect::<Vec<_>>())).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("worker panicked")).collect()
+    });
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, t)| t).collect()
+}
+
+/// How images fill the space they are given.
+pub const SCALE: Resize = Resize::Scale(Some(FilterType::Triangle));
+
+/// An image resized and encoded for `area`, which is too slow to do on the UI thread as it is drawn.
+pub fn encoded(picker: &Picker, img: DynamicImage, area: Size) -> StatefulProtocol {
+    let mut proto = picker.new_resize_protocol(img);
+    let size = proto.size_for(SCALE, area);
+    if let Some(size) = proto.needs_resize(&SCALE, size) {
+        proto.resize_encode(&SCALE, size);
+    }
+    proto
+}
+
 /// Draws an image scaled to fit, centred in `area`; returns where it landed.
 pub fn draw_image(f: &mut Frame, area: Rect, proto: &mut StatefulProtocol) -> Rect {
-    draw_image_with(f, area, proto, Resize::Scale(Some(FilterType::Triangle)))
+    draw_image_with(f, area, proto, SCALE)
 }
 
 /// Like `draw_image`, but never enlarges: keeps per-frame terminal output small for video.
@@ -735,12 +828,15 @@ pub fn draw_image_no_upscale(f: &mut Frame, area: Rect, proto: &mut StatefulProt
 }
 
 fn draw_image_with(f: &mut Frame, area: Rect, proto: &mut StatefulProtocol, resize: Resize) -> Rect {
-    let size = proto.size_for(resize.clone(), area.as_size());
-    let x = area.x + area.width.saturating_sub(size.width) / 2;
-    let y = area.y + area.height.saturating_sub(size.height) / 2;
-    let target = Rect::new(x, y, size.width, size.height).intersection(area);
+    let target = centred(proto.size_for(resize.clone(), area.as_size()), area);
     f.render_stateful_widget(StatefulImage::default().resize(resize), target, proto);
     target
+}
+
+pub fn centred(size: Size, area: Rect) -> Rect {
+    let x = area.x + area.width.saturating_sub(size.width) / 2;
+    let y = area.y + area.height.saturating_sub(size.height) / 2;
+    Rect::new(x, y, size.width, size.height).intersection(area)
 }
 
 pub fn fmt_bytes(n: u64) -> String {
@@ -752,12 +848,16 @@ pub fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// Shortens `s` to `max` columns.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if Span::raw(s).width() <= max {
         return s.to_string();
     }
-    let keep: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{keep}…")
+    let mut keep = s.to_string();
+    while !keep.is_empty() && Span::raw(keep.as_str()).width() >= max {
+        keep.pop();
+    }
+    keep + "…"
 }
 
 /// Clipboard via OSC 52: works locally, over SSH and through tmux in most terminals.
@@ -766,4 +866,54 @@ fn copy_osc52(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_keys(app: &mut App, keys: &str) {
+        for ch in keys.chars() {
+            app.on_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn a_comment_stays_on_its_item() {
+        let spool = std::env::temp_dir().join(format!("lightbox-pane-{}.jsonl", std::process::id()));
+        let line = |batch| {
+            let it = Item { batch, ..Item::new(Kind::Image, vec![format!("/{batch}.png").into()], "t") };
+            serde_json::to_string(&it).unwrap() + "\n"
+        };
+        std::fs::write(&spool, line(1)).unwrap();
+        let (reader, items) = queue::Reader::at(spool.clone());
+        let mut app = App::new(queue::Scope::All, reader, items, Vec::new(), None);
+        app.select(0);
+
+        type_keys(&mut app, "ctoo dark");
+        std::fs::write(&spool, line(1) + &line(2)).unwrap();
+        assert!(app.ingest());
+        assert_eq!((app.items[app.sel].batch, app.unseen), (1, 1));
+
+        app.paste(" here\r\nfix it");
+        assert_eq!(app.input.as_deref(), Some("too dark here fix it"));
+        app.on_key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input.as_deref(), Some("too dark here fix "));
+
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.paste("q");
+        std::fs::write(&spool, line(1) + &line(2) + &line(3)).unwrap();
+        assert!(app.ingest());
+        assert_eq!(app.items[app.sel].batch, 3);
+        std::fs::remove_file(&spool).unwrap();
+    }
+
+    #[test]
+    fn notes_get_the_rows_they_fill() {
+        let rows =
+            |s: &str| wrapped_height(&Paragraph::new(s.to_string()).wrap(ratatui::widgets::Wrap { trim: true }), 10, 6);
+        assert_eq!((rows("short"), rows("请检查这个图标的位置"), rows("sevenish sevenish")), (1, 2, 2));
+        assert_eq!(rows(&"long ".repeat(50)), 6);
+        assert_eq!(truncate("请检查图标", 6), "请检…");
+    }
 }

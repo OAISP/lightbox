@@ -99,13 +99,17 @@ pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-/// Resolves paths against `base`, expanding globs.
+/// Resolves paths against `base`, expanding globs. Whatever exists as written is taken literally,
+/// since folders can be named `[slug]`.
 pub fn expand(raw: &[String], base: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for r in raw {
         let p = resolve(base, r);
-        if r.contains(['*', '?', '[']) {
-            let mut hits: Vec<_> = glob::glob(&p.to_string_lossy()).into_iter().flatten().flatten().collect();
+        if r.contains(['*', '?', '[']) && !p.exists() {
+            let root = p.ancestors().find(|a| a.is_dir()).unwrap_or(base);
+            let pattern =
+                Path::new(&glob::Pattern::escape(&root.to_string_lossy())).join(p.strip_prefix(root).unwrap_or(&p));
+            let mut hits: Vec<_> = glob::glob(&pattern.to_string_lossy()).into_iter().flatten().flatten().collect();
             hits.sort();
             paths.extend(hits);
         } else {
@@ -129,27 +133,75 @@ pub fn from_paths(kind: Option<Kind>, raw: &[String], base: &Path, source: &str)
     Some(Item::new(kind, paths, source))
 }
 
-static REVIEW_BLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*```review[ \t]*\r?\n(.*?)^[ \t]*```").unwrap());
-static ANY_FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?ms)^[ \t]*```.*?^[ \t]*```").unwrap());
-static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]*`").unwrap());
+static BACKTICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new("`+").unwrap());
 static MD_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\s*\)"#).unwrap());
 static DIRECTIVE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*(?:(\w+)\s*:\s*)?(.*?)\s*(?:@\s*([\d:.]+)s?)?\s*(?:"([^"]*)")?\s*$"#).unwrap());
+    // A kind has at least two letters: `C:` starts a Windows path.
+    LazyLock::new(|| {
+        Regex::new(r#"^\s*(?:(\w{2,})\s*:\s*)?(.*?)\s*(?:@\s*([\d:.]+)s?)?\s*(?:"([^"]*)")?\s*$"#).unwrap()
+    });
 
 /// The reply without fenced or inline code, where markup is quoted rather than meant.
 pub fn prose(text: &str) -> String {
-    INLINE_CODE.replace_all(&ANY_FENCE.replace_all(text, ""), "").into_owned()
+    strip_code_spans(&split_fences(text).0)
+}
+
+/// Splits a reply into the text outside its code fences and the bodies of its ```review blocks.
+/// As in CommonMark, only a fence at least as long closes one, so a longer fence can quote a shorter one.
+fn split_fences(text: &str) -> (String, Vec<String>) {
+    let (mut outside, mut reviews) = (String::new(), Vec::new());
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some((open, info)) = fence(line) {
+            let closes = |l: &str| fence(l).is_some_and(|(run, rest)| rest.is_empty() && run.starts_with(open));
+            let body: Vec<&str> = lines.by_ref().take_while(|l| !closes(l)).collect();
+            if info == "review" {
+                reviews.push(body.join("\n"));
+            }
+        } else {
+            outside.push_str(line);
+        }
+        outside.push('\n');
+    }
+    (outside, reviews)
+}
+
+/// The run of backticks or tildes that makes `line` a code fence, and the text after it.
+fn fence(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start_matches([' ', '\t', '>']);
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let (run, info) = line.split_at(line.len() - line.trim_start_matches(mark).len());
+    let inline = mark == '`' && info.contains('`');
+    (run.len() >= 3 && !inline).then(|| (run, info.trim()))
+}
+
+/// Drops inline code: a run of backticks up to the next run of the same length in its paragraph.
+fn strip_code_spans(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(open) = BACKTICKS.find(rest) {
+        out.push_str(&rest[..open.start()]);
+        let body = &rest[open.end()..];
+        let paragraph = body.split("\n\n").next().unwrap_or_default();
+        match BACKTICKS.find_iter(paragraph).find(|m| m.len() == open.len()) {
+            Some(close) => rest = &body[close.end()..],
+            None => {
+                out.push_str(open.as_str());
+                rest = body;
+            }
+        }
+    }
+    out + rest
 }
 
 /// Extracts media items from agent output: ```review blocks and markdown images of local files.
 /// In a block, any line that isn't media becomes the note of the media line above it.
 pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
-    for block in REVIEW_BLOCK.captures_iter(text) {
+    let (outside, reviews) = split_fences(text);
+    for block in &reviews {
         let start = items.len();
-        for line in block[1].lines() {
+        for line in block.lines() {
             if let Some(it) = parse_directive(line, base, source) {
                 items.push(it);
             } else if let (Some(last), text) = (items[start..].last_mut(), line.trim())
@@ -163,7 +215,7 @@ pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
             }
         }
     }
-    for m in MD_IMAGE.captures_iter(&prose(text)) {
+    for m in MD_IMAGE.captures_iter(&strip_code_spans(&outside)) {
         let raw = m.get(2).or(m.get(3)).unwrap().as_str();
         if raw.contains("://") && !raw.starts_with("file://") || raw.starts_with("data:") {
             continue;
@@ -256,6 +308,36 @@ mod tests {
         assert_eq!((items[0].kind, items[0].title.as_deref()), (Kind::Image, Some("shot")));
         assert_eq!(items[0].note.as_deref(), Some("after the fix"));
         assert_eq!(items[1].kind, Kind::Audio);
+    }
+
+    #[test]
+    fn quoted_markup_is_not_meant() {
+        let quoted = [
+            "````md\n```review\nimage: a.png\n```\n![x](a.png)\n````",
+            "````\n```\n![x](a.png)\n```\n````",
+            "~~~\n![x](a.png)\n~~~",
+            "> ```\n> ![x](a.png)\n> ```",
+            "```\nunclosed ![x](a.png)",
+            "``![x](a.png)`` and `` `![x](a.png)` ``",
+        ];
+        let d = fixture();
+        for text in quoted {
+            assert!(parse_markup(text, &d.0, "t").is_empty(), "{text}");
+        }
+        let meant = "```sh\nls\n```\nit`s ![x](a.png)\n\n~~~\ncode\n~~~\n```inline``` ![y](b.png)";
+        assert_eq!(parse_markup(meant, &d.0, "t").len(), 2);
+    }
+
+    #[test]
+    fn existing_paths_are_not_patterns() {
+        let d = fixture();
+        d.touch("app/[slug]/x.png");
+        d.touch("app/[slug]/y.png");
+        let count = |raw: &str| expand(&[raw.to_string()], &d.0).len();
+        assert_eq!((count("app/[slug]/x.png"), count("app/[slug]/*.png"), count("[ab].png")), (1, 2, 2));
+        assert_eq!(expand(&["*.png".to_string()], &d.0.join("app/[slug]")).len(), 2);
+        let absolute = format!("```review\n{}\n```", d.0.join("a.png").display());
+        assert_eq!(parse_markup(&absolute, &d.0, "t").len(), 1);
     }
 
     #[test]
