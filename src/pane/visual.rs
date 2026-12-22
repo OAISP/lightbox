@@ -1,133 +1,271 @@
 //! Still images, animated GIFs, before/after comparison and galleries.
 
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
-use image::{AnimationDecoder, DynamicImage, GenericImageView, Rgba, RgbaImage, imageops::FilterType};
+use image::codecs::gif::GifDecoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, Rgb, RgbImage, Rgba, RgbaImage};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui_image::Image;
 use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use ratatui_image::protocol::{Protocol, StatefulProtocol};
 
-use super::{ACCENT, DIM, ItemView, Keys, draw_image, fmt_bytes};
+use super::{ACCENT, DIM, ItemView, Keys, SCALE, WORKERS, centred, draw_image, encoded, fmt_bytes, parallel};
 
 const MAX_GIF_FRAMES: usize = 400;
+/// Most memory for an animation's encoded frames; one that needs more is shown smaller.
+const MAX_GIF_BYTES: f64 = 96e6;
 const THUMB_PX: u32 = 480;
 
-pub enum Decoded {
-    Frames(Vec<(DynamicImage, Duration)>),
-    Pair(DynamicImage, DynamicImage),
-    Many(Vec<(PathBuf, DynamicImage)>),
-}
-
-pub fn decode_frames(path: &Path) -> Result<Vec<(DynamicImage, Duration)>> {
+/// Builds the view of an image file, encoded for `area`.
+pub fn view(path: PathBuf, picker: &Picker, area: Size) -> Result<Box<dyn ItemView + Send>> {
     let is_gif = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    if is_gif {
-        let file = std::io::BufReader::new(std::fs::File::open(path)?);
-        let frames: Vec<_> =
-            image::codecs::gif::GifDecoder::new(file)?.into_frames().take(MAX_GIF_FRAMES).collect::<Result<_, _>>()?;
-        if frames.len() > 1 {
-            return Ok(frames
-                .into_iter()
-                .map(|f| {
-                    let ms = Duration::from(f.delay()).max(Duration::from_millis(20));
-                    (DynamicImage::ImageRgba8(f.into_buffer()), ms)
-                })
-                .collect());
-        }
-    }
-    Ok(vec![(open(path)?, Duration::ZERO)])
+    // A mislabelled GIF still opens as whatever it is.
+    let frames = if is_gif { count_frames(&path).unwrap_or(1) } else { 1 };
+    Ok(if frames > 1 {
+        Box::new(GifView::new(path, frames, picker)?)
+    } else {
+        Box::new(ImageView::new(path, picker, area)?)
+    })
 }
 
-pub fn open(path: &Path) -> Result<DynamicImage> {
+fn open(path: &Path) -> Result<DynamicImage> {
     image::ImageReader::open(path)?
         .with_guessed_format()?
         .decode()
         .with_context(|| format!("decode {}", path.display()))
 }
 
-pub fn decode_many(paths: &[PathBuf]) -> Vec<(PathBuf, DynamicImage)> {
-    paths.iter().filter_map(|p| Some((p.clone(), open(p).ok()?.thumbnail(THUMB_PX, THUMB_PX)))).collect()
-}
-
-fn describe(path: &Path, img: &DynamicImage, extra: &str) -> String {
+fn describe(path: &Path, (w, h): (u32, u32), extra: &str) -> String {
     let size = std::fs::metadata(path).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-    let (w, h) = img.dimensions();
     format!("{w}×{h}{extra} · {size}")
 }
 
-// ── single image / animation ────────────────────────────────────────────────
+/// `area` in pixels.
+fn pixels(area: Size, picker: &Picker) -> (u32, u32) {
+    let font = picker.font_size();
+    (area.width as u32 * font.width as u32, area.height as u32 * font.height as u32)
+}
 
-pub struct ImageView {
+// ── single image ────────────────────────────────────────────────────────────
+
+struct ImageView {
     path: PathBuf,
-    frames: Vec<(StatefulProtocol, Duration)>,
-    cur: usize,
-    playing: bool,
-    next_at: Instant,
+    image: StatefulProtocol,
     info: String,
 }
 
 impl ImageView {
-    pub fn new(path: PathBuf, frames: Vec<(DynamicImage, Duration)>, picker: &Picker) -> Self {
-        let extra = if frames.len() > 1 { format!(" · {} frames", frames.len()) } else { String::new() };
-        let info = describe(&path, &frames[0].0, &extra);
-        let frames = frames.into_iter().map(|(img, d)| (picker.new_resize_protocol(img), d)).collect();
-        Self { path, frames, cur: 0, playing: true, next_at: Instant::now(), info }
-    }
-
-    fn animated(&self) -> bool {
-        self.frames.len() > 1
+    fn new(path: PathBuf, picker: &Picker, area: Size) -> Result<Self> {
+        let img = open(&path)?;
+        let info = describe(&path, img.dimensions(), "");
+        Ok(Self { path, image: encoded(picker, img, area), info })
     }
 }
 
 impl ItemView for ImageView {
     fn render(&mut self, f: &mut Frame, area: Rect) {
-        draw_image(f, area, &mut self.frames[self.cur].0);
+        draw_image(f, area, &mut self.image);
+    }
+
+    fn info(&self) -> String {
+        self.info.clone()
+    }
+
+    fn keys(&self) -> Keys {
+        vec![]
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+// ── animation ───────────────────────────────────────────────────────────────
+
+type GifFrame = (Protocol, Duration);
+
+/// An animated GIF. Frames are decoded and encoded for the pane once, in the background, and kept only
+/// in that form; it plays as they arrive.
+struct GifView {
+    path: PathBuf,
+    picker: Picker,
+    total: usize,
+    info: String,
+    /// The area `frames` are encoded for.
+    area: Size,
+    frames: Vec<GifFrame>,
+    /// Frames still on their way.
+    incoming: Option<Receiver<GifFrame>>,
+    cur: usize,
+    playing: bool,
+    next_at: Instant,
+}
+
+fn gif_decoder(path: &Path) -> Result<GifDecoder<BufReader<File>>> {
+    Ok(GifDecoder::new(BufReader::new(File::open(path)?))?)
+}
+
+fn count_frames(path: &Path) -> Result<usize> {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let mut gif = options.read_info(BufReader::new(File::open(path)?))?;
+    let mut n = 0;
+    // A file cut short still has the frames before the cut.
+    while n < MAX_GIF_FRAMES && matches!(gif.next_frame_info(), Ok(Some(_))) {
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn encode_frame(frame: &image::Frame, picker: &Picker, area: Size) -> Result<Protocol> {
+    Ok(picker.new_protocol(DynamicImage::ImageRgba8(frame.buffer().clone()), area, SCALE)?)
+}
+
+fn encoded_bytes(proto: &Protocol, picker: &Picker) -> usize {
+    let (w, h) = pixels(proto.size(), picker);
+    match proto {
+        Protocol::Sixel(p) => p.data.len(),
+        Protocol::ITerm2(p) => p.data.len(),
+        // RGBA as base64, unless the terminal takes something smaller.
+        Protocol::Kitty(_) => (w * h) as usize * 16 / 3,
+        Protocol::Halfblocks(_) => 0,
+    }
+}
+
+/// Decodes and encodes every frame in order, a few at a time, until done or nobody is listening.
+fn encode_gif(path: &Path, picker: &Picker, area: Size, total: usize, tx: &Sender<GifFrame>) -> Result<()> {
+    let first = gif_decoder(path)?.into_frames().next().context("no frames")??;
+    let bytes = encoded_bytes(&encode_frame(&first, picker, area)?, picker) * total;
+    let shrink = (MAX_GIF_BYTES / bytes as f64).sqrt().min(1.0);
+    let shrunk = |cells: u16| ((cells as f64 * shrink) as u16).max(1);
+    let area = Size::new(shrunk(area.width), shrunk(area.height));
+
+    let mut frames = gif_decoder(path)?.into_frames().take(MAX_GIF_FRAMES);
+    loop {
+        let batch: Vec<_> = frames.by_ref().take(WORKERS).map_while(|f| f.ok()).collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let encoded = parallel(batch.len(), |i| {
+            let delay = Duration::from(batch[i].delay()).max(Duration::from_millis(20));
+            encode_frame(&batch[i], picker, area).map(|p| (p, delay))
+        });
+        for frame in encoded {
+            tx.send(frame?)?;
+        }
+    }
+}
+
+impl GifView {
+    fn new(path: PathBuf, total: usize, picker: &Picker) -> Result<Self> {
+        let info = describe(&path, gif_decoder(&path)?.dimensions(), &format!(" · {total} frames"));
+        Ok(Self {
+            path,
+            picker: picker.clone(),
+            total,
+            info,
+            area: Size::default(),
+            frames: Vec::new(),
+            incoming: None,
+            cur: 0,
+            playing: true,
+            next_at: Instant::now(),
+        })
+    }
+
+    fn encode_for(&mut self, area: Size) {
+        let (tx, rx) = channel();
+        let (path, picker, total) = (self.path.clone(), self.picker.clone(), self.total);
+        std::thread::spawn(move || encode_gif(&path, &picker, area, total, &tx));
+        (self.area, self.frames, self.incoming, self.cur) = (area, Vec::new(), Some(rx), 0);
+    }
+
+    /// Takes in frames as they are ready; returns whether there is now one to show, or none to come.
+    fn receive(&mut self) -> bool {
+        let Some(rx) = &self.incoming else { return false };
+        let waiting = self.frames.is_empty();
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => self.frames.push(frame),
+                Err(TryRecvError::Empty) => return waiting && !self.frames.is_empty(),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        // Decoding stops early in a file that was cut short.
+        (self.incoming, self.total) = (None, self.frames.len());
+        waiting
+    }
+
+    fn step(&mut self, by: usize) {
+        self.playing = false;
+        if !self.frames.is_empty() {
+            self.cur = (self.cur + by) % self.frames.len();
+        }
+    }
+}
+
+impl ItemView for GifView {
+    fn render(&mut self, f: &mut Frame, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
+        if self.area != area.as_size() {
+            self.encode_for(area.as_size());
+        }
+        if let Some((frame, _)) = self.frames.get(self.cur) {
+            f.render_widget(Image::new(frame), centred(frame.size(), area));
+        } else if self.incoming.is_none() {
+            f.render_widget(Paragraph::new("⚠ no frame could be decoded").fg(Color::Yellow), area);
+        }
     }
 
     fn key(&mut self, key: KeyCode) -> bool {
-        if !self.animated() {
-            return false;
-        }
         match key {
             KeyCode::Char(' ') => self.playing = !self.playing,
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.playing = false;
-                self.cur = (self.cur + 1) % self.frames.len();
-            }
-            KeyCode::Left | KeyCode::Char('h') => {
-                self.playing = false;
-                self.cur = (self.cur + self.frames.len() - 1) % self.frames.len();
-            }
+            KeyCode::Right | KeyCode::Char('l') => self.step(1),
+            KeyCode::Left | KeyCode::Char('h') => self.step(self.frames.len().saturating_sub(1)),
             _ => return false,
         }
         true
     }
 
     fn tick(&mut self) -> bool {
-        if !self.animated() || !self.playing || Instant::now() < self.next_at {
+        if self.receive() {
+            self.next_at = Instant::now() + self.frames.first().map_or(Duration::ZERO, |f| f.1);
+            return true;
+        }
+        if !self.playing || Instant::now() < self.next_at {
             return false;
         }
-        self.cur = (self.cur + 1) % self.frames.len();
-        self.next_at = Instant::now() + self.frames[self.cur].1;
+        // At the last frame so far, wait for the next one rather than start over.
+        let next = match self.cur + 1 {
+            n if n < self.frames.len() => n,
+            _ if self.incoming.is_none() && !self.frames.is_empty() => 0,
+            _ => return false,
+        };
+        self.cur = next;
+        self.next_at = Instant::now() + self.frames[next].1;
         true
     }
 
     fn info(&self) -> String {
-        if self.animated() {
-            format!("{} · frame {}/{}", self.info, self.cur + 1, self.frames.len())
-        } else {
-            self.info.clone()
-        }
+        format!("{} · frame {}/{}", self.info, self.cur + 1, self.total)
     }
 
     fn keys(&self) -> Keys {
-        if self.animated() { vec![("space", "play/pause"), ("←→", "step")] } else { vec![] }
+        vec![("space", "play/pause"), ("←→", "step")]
     }
 
     fn path(&self) -> &Path {
@@ -147,20 +285,24 @@ enum Mode {
 
 pub struct CompareView {
     paths: [PathBuf; 2],
-    a: DynamicImage,
-    b: DynamicImage,
+    /// Before, after, and their difference.
+    full: [DynamicImage; 3],
+    /// The same, no larger than `area` can show, so that moving the swipe stays quick.
+    fitted: [OnceLock<DynamicImage>; 3],
+    area: Size,
     mode: Mode,
     split: f32,
     showing_b: bool,
     protos: Vec<StatefulProtocol>,
     picker: Picker,
     stale: bool,
-    diff: DynamicImage,
     stats: String,
 }
 
 impl CompareView {
-    pub fn new(paths: [PathBuf; 2], a: DynamicImage, b: DynamicImage, picker: &Picker) -> Self {
+    pub fn open(paths: [PathBuf; 2], picker: &Picker, area: Size) -> Result<Self> {
+        let images = parallel(2, |i| open(&paths[i])).into_iter().collect::<Result<Vec<_>>>()?;
+        let [a, b]: [_; 2] = images.try_into().expect("two images");
         let size_note = if a.dimensions() != b.dimensions() {
             format!(" (after was {}×{}, scaled)", b.width(), b.height())
         } else {
@@ -173,37 +315,70 @@ impl CompareView {
         };
         let (diff, stats) = pixel_diff(&a, &b);
         let stats = format!("{}×{} · {stats}{size_note}", a.width(), a.height());
-        Self {
+        let mut view = Self {
             paths,
-            a,
-            b,
+            full: [a, b, diff],
+            fitted: Default::default(),
+            area,
             mode: Mode::Side,
             split: 0.5,
             showing_b: true,
             protos: vec![],
             picker: picker.clone(),
             stale: true,
-            diff,
             stats,
+        };
+        view.rebuild();
+        Ok(view)
+    }
+
+    fn fitted(&self, i: usize) -> &DynamicImage {
+        self.fitted[i].get_or_init(|| {
+            let (img, (w, h)) = (&self.full[i], pixels(self.area, &self.picker));
+            if img.width() <= w && img.height() <= h {
+                img.clone()
+            } else {
+                img.resize(w.max(1), h.max(1), FilterType::Triangle)
+            }
+        })
+    }
+
+    /// Where images go: before and after next to each other, or one at a time.
+    fn slots(&self, area: Rect) -> Vec<Rect> {
+        if self.mode != Mode::Side {
+            return vec![area];
+        }
+        let (w, h) = pixels(area.as_size(), &self.picker);
+        if w >= h {
+            Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).split(area).to_vec()
+        } else {
+            Layout::vertical([Constraint::Fill(1); 2]).split(area).to_vec()
         }
     }
 
     fn rebuild(&mut self) {
-        let p = &self.picker;
-        self.protos = match self.mode {
-            Mode::Side => vec![p.new_resize_protocol(self.a.clone()), p.new_resize_protocol(self.b.clone())],
-            Mode::Swipe => vec![p.new_resize_protocol(swipe(&self.a, &self.b, self.split))],
-            Mode::Blink => vec![p.new_resize_protocol(if self.showing_b { self.b.clone() } else { self.a.clone() })],
-            Mode::Diff => vec![p.new_resize_protocol(self.diff.clone())],
+        let slots = self.slots(Rect::from((Position::ORIGIN, self.area)));
+        let image = |i| match self.mode {
+            Mode::Side | Mode::Blink => self.fitted(i).clone(),
+            Mode::Swipe => swipe(self.fitted(0), self.fitted(1), self.split),
+            Mode::Diff => self.fitted(2).clone(),
         };
+        let count = if matches!(self.mode, Mode::Side | Mode::Blink) { 2 } else { 1 };
+        self.protos =
+            parallel(count, |i| encoded(&self.picker, image(i), under_label(slots[i.min(slots.len() - 1)]).as_size()));
         self.stale = false;
     }
+}
+
+/// The part of a slot below its label.
+fn under_label(slot: Rect) -> Rect {
+    Rect { y: slot.y + 1, height: slot.height.saturating_sub(1), ..slot }
 }
 
 /// Highlights changed pixels in magenta over a dimmed grayscale of the "after" image.
 fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
     let (a, b) = (a.to_rgba8(), b.to_rgba8());
-    let mut out = RgbaImage::new(a.width(), a.height());
+    let mut out = RgbImage::new(a.width(), a.height());
     let (mut changed, mut min, mut max) = (0u64, (u32::MAX, u32::MAX), (0, 0));
     for (x, y, pa) in a.enumerate_pixels() {
         let pb = b.get_pixel(x, y);
@@ -212,10 +387,10 @@ fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
             changed += 1;
             min = (min.0.min(x), min.1.min(y));
             max = (max.0.max(x), max.1.max(y));
-            Rgba([255, 0, 170, 255])
+            Rgb([255, 0, 170])
         } else {
             let l = ((pb[0] as u32 * 3 + pb[1] as u32 * 6 + pb[2] as u32) / 10 * 35 / 100) as u8;
-            Rgba([l, l, l, 255])
+            Rgb([l, l, l])
         };
         out.put_pixel(x, y, px);
     }
@@ -225,7 +400,7 @@ fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
     } else {
         format!("Δ {pct:.2}% px in {}×{} at {},{}", max.0 - min.0 + 1, max.1 - min.1 + 1, min.0, min.1)
     };
-    (DynamicImage::ImageRgba8(out), stats)
+    (DynamicImage::ImageRgb8(out), stats)
 }
 
 fn swipe(a: &DynamicImage, b: &DynamicImage, split: f32) -> DynamicImage {
@@ -242,24 +417,20 @@ fn swipe(a: &DynamicImage, b: &DynamicImage, split: f32) -> DynamicImage {
 
 impl ItemView for CompareView {
     fn render(&mut self, f: &mut Frame, area: Rect) {
+        if self.area != area.as_size() {
+            (self.area, self.fitted, self.stale) = (area.as_size(), Default::default(), true);
+        }
         if self.stale {
             self.rebuild();
         }
         let labelled = |f: &mut Frame, area: Rect, label: &str, proto: &mut StatefulProtocol| {
-            let body = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
-            let img = draw_image(f, body, proto);
+            let img = draw_image(f, under_label(area), proto);
             let head = Rect { y: img.y - 1, height: 1, ..img };
             f.render_widget(Paragraph::new(label.to_string()).fg(DIM).centered(), head);
         };
         match self.mode {
             Mode::Side => {
-                let font = self.picker.font_size();
-                let wide = area.width as u32 * font.width as u32 >= area.height as u32 * font.height as u32;
-                let halves = if wide {
-                    Layout::horizontal([Constraint::Fill(1); 2]).spacing(1).split(area)
-                } else {
-                    Layout::vertical([Constraint::Fill(1); 2]).split(area)
-                };
+                let halves = self.slots(area);
                 let (pa, pb) = self.protos.split_at_mut(1);
                 labelled(f, halves[0], "before", &mut pa[0]);
                 labelled(f, halves[1], "after", &mut pb[0]);
@@ -267,7 +438,10 @@ impl ItemView for CompareView {
             Mode::Swipe => {
                 labelled(f, area, &format!("before ◀ {:.0}% ▶ after", self.split * 100.0), &mut self.protos[0])
             }
-            Mode::Blink => labelled(f, area, if self.showing_b { "after" } else { "before" }, &mut self.protos[0]),
+            Mode::Blink => {
+                let label = if self.showing_b { "after" } else { "before" };
+                labelled(f, area, label, &mut self.protos[self.showing_b as usize])
+            }
             Mode::Diff => labelled(f, area, "changed pixels", &mut self.protos[0]),
         }
     }
@@ -286,7 +460,7 @@ impl ItemView for CompareView {
             },
             KeyCode::Char(' ') if self.mode == Mode::Blink => {
                 self.showing_b = !self.showing_b;
-                self.mode
+                return true;
             }
             KeyCode::Left | KeyCode::Char('h') if self.mode == Mode::Swipe => {
                 self.split = (self.split - 0.05).max(0.0);
@@ -324,33 +498,60 @@ impl ItemView for CompareView {
 
 // ── gallery ─────────────────────────────────────────────────────────────────
 
+/// One image of a gallery at full size.
+enum Focused {
+    Loading(Receiver<StatefulProtocol>),
+    Ready(Box<StatefulProtocol>),
+}
+
+/// Columns of tiles, and the size of one.
+fn tiles(area: Size, count: usize) -> (usize, Size) {
+    let cols = (area.width as usize / 26).clamp(1, count.max(1));
+    let width = area.width / cols as u16;
+    (cols, Size::new(width, (width / 2 + 2).min(area.height / 2).max(5)))
+}
+
 pub struct GalleryView {
     thumbs: Vec<(PathBuf, StatefulProtocol)>,
     sel: usize,
     cols: usize,
     scroll: usize,
-    focused: Option<StatefulProtocol>,
+    area: Size,
+    focused: Option<Focused>,
     picker: Picker,
     missing: usize,
 }
 
 impl GalleryView {
-    pub fn new(images: Vec<(PathBuf, DynamicImage)>, requested: usize, picker: &Picker) -> Self {
-        let missing = requested - images.len();
-        let thumbs = images.into_iter().map(|(p, img)| (p, picker.new_resize_protocol(img))).collect();
-        Self { thumbs, sel: 0, cols: 1, scroll: 0, focused: None, picker: picker.clone(), missing }
+    pub fn open(paths: &[PathBuf], picker: &Picker, area: Size) -> Self {
+        let (cols, tile) = tiles(area, paths.len());
+        let inside = Size::new(tile.width.saturating_sub(2), tile.height - 2);
+        let thumbs: Vec<_> = parallel(paths.len(), |i| {
+            let img = open(&paths[i]).ok()?.thumbnail(THUMB_PX, THUMB_PX);
+            Some((paths[i].clone(), encoded(picker, img, inside)))
+        });
+        let thumbs: Vec<_> = thumbs.into_iter().flatten().collect();
+        let missing = paths.len() - thumbs.len();
+        Self { thumbs, sel: 0, cols, scroll: 0, area, focused: None, picker: picker.clone(), missing }
     }
 }
 
 impl ItemView for GalleryView {
     fn render(&mut self, f: &mut Frame, area: Rect) {
-        if let Some(proto) = &mut self.focused {
-            draw_image(f, area, proto);
-            return;
+        self.area = area.as_size();
+        match &mut self.focused {
+            Some(Focused::Ready(proto)) => {
+                draw_image(f, area, proto);
+                return;
+            }
+            Some(Focused::Loading(_)) => {
+                f.render_widget(Paragraph::new("loading…").fg(DIM), area);
+                return;
+            }
+            None => {}
         }
-        self.cols = (area.width as usize / 26).clamp(1, self.thumbs.len().max(1));
-        let tile_w = area.width / self.cols as u16;
-        let tile_h = (tile_w / 2 + 2).min(area.height / 2).max(5);
+        let (cols, Size { width: tile_w, height: tile_h }) = tiles(self.area, self.thumbs.len());
+        self.cols = cols;
         let rows = (area.height / tile_h).max(1) as usize;
         let sel_row = self.sel / self.cols;
         self.scroll = self.scroll.clamp(sel_row.saturating_sub(rows - 1), sel_row);
@@ -395,11 +596,23 @@ impl ItemView for GalleryView {
             KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + self.cols).min(n - 1),
             KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(self.cols),
             KeyCode::Enter => {
-                let full = open(&self.thumbs[self.sel].0).unwrap_or_else(|_| DynamicImage::new_rgba8(1, 1));
-                self.focused = Some(self.picker.new_resize_protocol(full));
+                let (tx, rx) = channel();
+                let (path, picker, area) = (self.thumbs[self.sel].0.clone(), self.picker.clone(), self.area);
+                std::thread::spawn(move || open(&path).map(|img| tx.send(encoded(&picker, img, area))));
+                self.focused = Some(Focused::Loading(rx));
             }
             _ => return false,
         }
+        true
+    }
+
+    fn tick(&mut self) -> bool {
+        let Some(Focused::Loading(rx)) = &self.focused else { return false };
+        self.focused = match rx.try_recv() {
+            Ok(proto) => Some(Focused::Ready(Box::new(proto))),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => None,
+        };
         true
     }
 
@@ -418,5 +631,38 @@ impl ItemView for GalleryView {
 
     fn path(&self) -> &Path {
         self.thumbs.get(self.sel).map_or(Path::new(""), |t| &t.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animations_keep_every_frame_in_order() {
+        use image::codecs::gif::GifEncoder;
+        let path = std::env::temp_dir().join(format!("lightbox-anim-{}.gif", std::process::id()));
+        let delays: Vec<Duration> = (2..12).map(|i| Duration::from_millis(i * 10)).collect();
+        let frames = delays.iter().enumerate().map(|(i, d)| {
+            let img = RgbaImage::from_pixel(8, 8, Rgba([i as u8 * 20, 0, 0, 255]));
+            image::Frame::from_parts(img, 0, 0, image::Delay::from_saturating_duration(*d))
+        });
+        GifEncoder::new(File::create(&path).unwrap()).encode_frames(frames).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+
+        let decoded = || {
+            let mut gif = GifView::new(path.clone(), count_frames(&path).unwrap(), &Picker::halfblocks()).unwrap();
+            gif.encode_for(Size::new(20, 10));
+            while gif.incoming.is_some() {
+                gif.receive();
+            }
+            assert_eq!(gif.total, gif.frames.len());
+            gif.frames.iter().map(|f| f.1).collect::<Vec<_>>()
+        };
+        assert_eq!(decoded(), delays);
+        std::fs::write(&path, &whole[..whole.len() * 2 / 3]).unwrap();
+        let cut = decoded();
+        assert!(!cut.is_empty() && cut.len() < delays.len() && delays.starts_with(&cut));
+        std::fs::remove_file(&path).unwrap();
     }
 }

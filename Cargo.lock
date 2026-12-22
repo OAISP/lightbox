@@ -839,6 +839,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "crossterm",
+ "gif",
  "glob",
  "icy_sixel",
  "image",
