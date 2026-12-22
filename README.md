@@ -74,11 +74,11 @@ The pane splits the agent's own terminal pane, even after you switch tabs:
 | Terminal | Opens |
 |---|---|
 | tmux, WezTerm, iTerm2, kitty (remote control on) | when media arrives |
-| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab) |
+| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab; `LIGHTBOX_AUTOSPLIT=always` doesn't wait) |
 | anything else | run `lightbox pane` in a second tab |
 
 - **One pane per project** (the enclosing git repo); `lightbox pane --all` shows every project.
-- **Closing:** a pane closes when its agent's session ends. `q` hides it until new media arrives, and `lightbox open` brings it back.
+- **Closing:** a pane closes when its agent's session ends. `q` closes it until new media opens it again as above, and `lightbox open` brings it back at once.
 
 | Keys | |
 |---|---|
@@ -184,7 +184,7 @@ Keys go under their section header, as in the examples above.
 | Variable | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | force `kitty`, `iterm2`, `sixel` or `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT=0` | never split; run `lightbox pane` yourself |
+| `LIGHTBOX_AUTOSPLIT` | `0`: never split, run `lightbox pane` yourself; `always`: in Windows Terminal and zellij, split as soon as media arrives, in whichever tab is focused |
 | `LIGHTBOX_TTS=off` | mute speech |
 | `LIGHTBOX_CONFIG` | the config file path |
 | `LIGHTBOX_HOME` | the state directory (default `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox` on macOS, `%LOCALAPPDATA%\lightbox` on Windows) |

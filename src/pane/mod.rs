@@ -16,10 +16,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Widget};
 use ratatui::{DefaultTerminal, Frame};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
@@ -125,6 +126,8 @@ struct App {
 
 pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
     let mut terminal = ratatui::init();
+    // Without it, a pasted line break would submit the comment and the rest would run as keys.
+    let _ = crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     // Claim and draw the pane before detection, which waits up to 2 s where the terminal doesn't answer.
     queue::touch_heartbeat(&scope);
     queue::compact();
@@ -135,24 +138,7 @@ pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
         queue::Scope::Project(p) => feedback::all(p),
         queue::Scope::All => Vec::new(),
     };
-    let mut app = App {
-        picker: Picker::halfblocks(),
-        scope,
-        input: None,
-        reviews,
-        watch,
-        quit_by_user: false,
-        help: false,
-        reader,
-        sel: 0,
-        items,
-        follow: true,
-        unseen: 0,
-        slot: Slot::Empty,
-        flash: None,
-        needs_clear: false,
-        list: None,
-    };
+    let mut app = App::new(scope, reader, items, reviews, watch);
     if let Some(last) = app.items.len().checked_sub(1) {
         app.select(app.set_range(last).start);
     }
@@ -165,6 +151,7 @@ pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
     if app.quit_by_user && matches!(app.scope, queue::Scope::Project(_)) {
         let _ = std::fs::write(app.scope.file("closed"), queue::now_millis().to_string());
     }
+    let _ = crossterm::execute!(std::io::stdout(), event::DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -219,6 +206,33 @@ fn parse_protocol(s: &str) -> Option<ProtocolType> {
 }
 
 impl App {
+    fn new(
+        scope: queue::Scope,
+        reader: queue::Reader,
+        items: Vec<Item>,
+        reviews: Vec<Feedback>,
+        watch: Option<u32>,
+    ) -> Self {
+        App {
+            picker: Picker::halfblocks(),
+            scope,
+            input: None,
+            reviews,
+            watch,
+            quit_by_user: false,
+            help: false,
+            reader,
+            sel: 0,
+            items,
+            follow: true,
+            unseen: 0,
+            slot: Slot::Empty,
+            flash: None,
+            needs_clear: false,
+            list: None,
+        }
+    }
+
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let (mut last_poll, mut last_beat) = (Instant::now() - POLL_EVERY, Instant::now() - Duration::from_secs(1));
         let mut dirty = true;
@@ -266,6 +280,10 @@ impl App {
                         }
                         dirty = true;
                     }
+                    Event::Paste(text) => {
+                        self.paste(&text);
+                        dirty = true;
+                    }
                     Event::Resize(..) => {
                         self.needs_clear = true;
                         dirty = true;
@@ -284,11 +302,13 @@ impl App {
         }
         let added = new.len();
         self.items.extend(new);
-        let overflow = self.items.len().saturating_sub(BACKLOG * 4);
+        // The item on screen stays, so a verdict can't land on another one.
+        let overflow = self.items.len().saturating_sub(BACKLOG * 4).min(self.sel);
         self.items.drain(..overflow);
         self.sel = self.sel.saturating_sub(overflow);
         self.list = self.list.map(|c| c.saturating_sub(overflow));
-        if self.follow || matches!(self.slot, Slot::Empty) {
+        // A comment being typed belongs to the item on screen.
+        if self.input.is_none() && (self.follow || matches!(self.slot, Slot::Empty)) {
             // Open a new set at its first item so the user steps forward through it.
             let last = self.items.len() - 1;
             self.select(self.set_range(last).start);
@@ -346,7 +366,8 @@ impl App {
 
     /// Returns false to quit.
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        // Windows reports AltGr as Ctrl+Alt.
+        let ctrl = mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT);
         if let Some(text) = &mut self.input {
             match code {
                 KeyCode::Enter => {
@@ -361,10 +382,18 @@ impl App {
                 KeyCode::Backspace => {
                     text.pop();
                 }
-                KeyCode::Char(ch) => text.push(ch),
+                KeyCode::Char('u') if ctrl => text.clear(),
+                KeyCode::Char('w') if ctrl => {
+                    let kept = text.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                    text.truncate(kept);
+                }
+                KeyCode::Char(ch) if !ctrl => text.push(ch),
                 _ => {}
             }
             return true;
+        }
+        if ctrl && code == KeyCode::Char('c') {
+            return false;
         }
         if std::mem::take(&mut self.help) {
             self.needs_clear = true;
@@ -386,7 +415,6 @@ impl App {
                 self.help = true;
                 self.needs_clear = true;
             }
-            KeyCode::Char('c') if ctrl => return false,
             KeyCode::Char('a') => self.review(Verdict::Approved, None),
             KeyCode::Char('x') => self.review(Verdict::Rejected, None),
             KeyCode::Char('c') if !self.items.is_empty() => self.input = Some(String::new()),
@@ -418,6 +446,14 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Pasted text goes into the comment being typed, on one line; elsewhere it means nothing.
+    fn paste(&mut self, text: &str) {
+        if let Some(input) = &mut self.input {
+            let lines: Vec<&str> = text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect();
+            input.push_str(&lines.join(" "));
+        }
     }
 
     fn list_key(&mut self, code: KeyCode, cursor: usize) -> bool {
@@ -500,7 +536,8 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         let note = self.items.get(self.sel).and_then(|it| it.note.clone()).filter(|_| self.list.is_none());
-        let note_h = note.as_deref().map_or(0, |n| wrapped_height(n, f.area().width.saturating_sub(4)).min(6));
+        let note = note.map(|n| Paragraph::new(n).fg(Color::White).wrap(ratatui::widgets::Wrap { trim: true }));
+        let note_h = note.as_ref().map_or(0, |n| wrapped_height(n, f.area().width.saturating_sub(2), 6));
         let [head, info, note_area, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -528,7 +565,7 @@ impl App {
         }
         if let Some(n) = note {
             let area = note_area.inner(ratatui::layout::Margin::new(1, 0));
-            f.render_widget(Paragraph::new(n).fg(Color::White).wrap(ratatui::widgets::Wrap { trim: true }), area);
+            f.render_widget(n, area);
         }
         let pos = match self.items.get(self.sel).map(|_| self.set_range(self.sel)) {
             Some(set) if set.len() > 1 => format!("set {}/{} · ", self.sel - set.start + 1, set.len()),
@@ -707,9 +744,12 @@ fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-fn wrapped_height(text: &str, width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    text.lines().map(|l| l.chars().count().div_ceil(w).max(1) as u16).sum()
+/// Rows a paragraph fills at `width`, up to `max`. Counted from a render, since word breaks and
+/// double-width characters make it more than characters over columns.
+fn wrapped_height(p: &Paragraph, width: u16, max: u16) -> u16 {
+    let mut buf = Buffer::empty(Rect::new(0, 0, width, max));
+    p.render(buf.area, &mut buf);
+    (0..max).rfind(|&y| (0..width).any(|x| buf[(x, y)].symbol() != " ")).map_or(0, |y| y + 1)
 }
 
 fn ago(batch_ms: u64) -> String {
@@ -752,12 +792,16 @@ pub fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// Shortens `s` to `max` columns.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if Span::raw(s).width() <= max {
         return s.to_string();
     }
-    let keep: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{keep}…")
+    let mut keep = s.to_string();
+    while !keep.is_empty() && Span::raw(keep.as_str()).width() >= max {
+        keep.pop();
+    }
+    keep + "…"
 }
 
 /// Clipboard via OSC 52: works locally, over SSH and through tmux in most terminals.
@@ -766,4 +810,54 @@ fn copy_osc52(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_keys(app: &mut App, keys: &str) {
+        for ch in keys.chars() {
+            app.on_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn a_comment_stays_on_its_item() {
+        let spool = std::env::temp_dir().join(format!("lightbox-pane-{}.jsonl", std::process::id()));
+        let line = |batch| {
+            let it = Item { batch, ..Item::new(Kind::Image, vec![format!("/{batch}.png").into()], "t") };
+            serde_json::to_string(&it).unwrap() + "\n"
+        };
+        std::fs::write(&spool, line(1)).unwrap();
+        let (reader, items) = queue::Reader::at(spool.clone());
+        let mut app = App::new(queue::Scope::All, reader, items, Vec::new(), None);
+        app.select(0);
+
+        type_keys(&mut app, "ctoo dark");
+        std::fs::write(&spool, line(1) + &line(2)).unwrap();
+        assert!(app.ingest());
+        assert_eq!((app.items[app.sel].batch, app.unseen), (1, 1));
+
+        app.paste(" here\r\nfix it");
+        assert_eq!(app.input.as_deref(), Some("too dark here fix it"));
+        app.on_key(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.input.as_deref(), Some("too dark here fix "));
+
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.paste("q");
+        std::fs::write(&spool, line(1) + &line(2) + &line(3)).unwrap();
+        assert!(app.ingest());
+        assert_eq!(app.items[app.sel].batch, 3);
+        std::fs::remove_file(&spool).unwrap();
+    }
+
+    #[test]
+    fn notes_get_the_rows_they_fill() {
+        let rows =
+            |s: &str| wrapped_height(&Paragraph::new(s.to_string()).wrap(ratatui::widgets::Wrap { trim: true }), 10, 6);
+        assert_eq!((rows("short"), rows("请检查这个图标的位置"), rows("sevenish sevenish")), (1, 2, 2));
+        assert_eq!(rows(&"long ".repeat(50)), 6);
+        assert_eq!(truncate("请检查图标", 6), "请检…");
+    }
 }

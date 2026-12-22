@@ -74,11 +74,11 @@ lightbox parse < reply.md
 | 终端 | 何时打开 |
 |---|---|
 | tmux、WezTerm、iTerm2、kitty（需开启远程控制） | 媒体到达时 |
-| Windows Terminal、zellij | 项目首次出现媒体后，在你下次提交提示词时打开（它们只能拆分当前聚焦的标签页） |
+| Windows Terminal、zellij | 项目首次出现媒体后，在你下次提交提示词时打开（它们只能拆分当前聚焦的标签页；设置 `LIGHTBOX_AUTOSPLIT=always` 则不等待） |
 | 其他终端 | 在另一个标签页中运行 `lightbox pane` |
 
 - **每个项目一个面板**（以所在的 git 仓库为准）；`lightbox pane --all` 显示所有项目。
-- **关闭：** 智能体会话结束时，面板随之关闭。按 `q` 隐藏面板，直到有新媒体到达；`lightbox open` 可重新打开。
+- **关闭：** 智能体会话结束时，面板随之关闭。按 `q` 关闭面板，有新媒体时按上表重新打开；`lightbox open` 可立即打开。
 
 | 按键 | |
 |---|---|
@@ -184,7 +184,7 @@ curl -sf --data-binary @- https://images.internal/generate -o "$LIGHTBOX_OUT/out
 | 变量 | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | 强制使用 `kitty`、`iterm2`、`sixel` 或 `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT=0` | 不自动拆分终端，手动运行 `lightbox pane` |
+| `LIGHTBOX_AUTOSPLIT` | `0`：不自动拆分终端，手动运行 `lightbox pane`；`always`：在 Windows Terminal 和 zellij 中，媒体一到达就拆分当前聚焦的标签页 |
 | `LIGHTBOX_TTS=off` | 关闭语音 |
 | `LIGHTBOX_CONFIG` | 配置文件路径 |
 | `LIGHTBOX_HOME` | 状态目录（默认 `$XDG_STATE_HOME/lightbox`；macOS 为 `~/Library/Application Support/lightbox`；Windows 为 `%LOCALAPPDATA%\lightbox`） |

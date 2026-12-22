@@ -55,7 +55,7 @@ pub fn load(path: &Path, at: f64) -> Result<Loaded> {
             Some((t, frame_at(path, t, 320).ok()?))
         })
         .collect();
-    let poster = frame_at(path, at.min(meta.duration), FRAME_PX)?;
+    let poster = still(path, at.min(meta.duration))?;
     let audio = if meta.has_audio { decode_ffmpeg(path).ok() } else { None };
     Ok(Loaded { meta, poster, strip, audio })
 }
@@ -95,6 +95,13 @@ fn frame_at(path: &Path, t: f64, max_w: u32) -> Result<DynamicImage> {
         bail!("no frame at {t:.2}s");
     }
     Ok(image::load_from_memory(&out.stdout)?)
+}
+
+/// The frame shown at `t`, or the closest one before it: there is none at the very end, and audio can
+/// outlast the video.
+fn still(path: &Path, t: f64) -> Result<DynamicImage> {
+    let frame = [0.0, 0.1, 1.0, t].into_iter().find_map(|back| frame_at(path, (t - back).max(0.0), FRAME_PX).ok());
+    frame.with_context(|| format!("no frame at {t:.2}s"))
 }
 
 /// A playback frame, already encoded on the reader thread when the terminal speaks Sixel.
@@ -184,6 +191,8 @@ pub struct VideoView {
     path: PathBuf,
     meta: Meta,
     picker: Picker,
+    /// Height over width as displayed; the stream's own size ignores rotation.
+    aspect: f64,
     frame: Shown,
     strip: Vec<(f64, StatefulProtocol)>,
     pos: f64,
@@ -209,6 +218,7 @@ impl VideoView {
         Self {
             path,
             picker: picker.clone(),
+            aspect: l.poster.height().max(1) as f64 / l.poster.width().max(1) as f64,
             frame: Shown::Image(picker.new_resize_protocol(l.poster)),
             strip: l.strip.into_iter().map(|(t, img)| (t, picker.new_resize_protocol(img))).collect(),
             pos: at.min(l.meta.duration),
@@ -230,12 +240,11 @@ impl VideoView {
         let font = self.picker.font_size();
         let (fw, fh) = (font.width.max(1) as f64, font.height.max(1) as f64);
         let cap = if self.picker.protocol_type() == ProtocolType::Halfblocks { 320 } else { FRAME_PX };
-        let aspect = self.meta.height.max(1) as f64 / self.meta.width.max(1) as f64;
         let mut cols = (self.frame_area.width as f64).min(cap as f64 / fw).max(8.0);
-        let mut rows = (cols * fw * aspect / fh).round();
+        let mut rows = (cols * fw * self.aspect / fh).round();
         if rows > self.frame_area.height as f64 {
             rows = (self.frame_area.height as f64).max(4.0);
-            cols = (rows * fh / aspect / fw).round();
+            cols = (rows * fh / self.aspect / fw).round();
         }
         let (cols, rows) = (cols as u16, rows as u16);
         (cols, rows, cols as u32 * font.width as u32, rows as u32 * font.height as u32)
@@ -248,7 +257,7 @@ impl VideoView {
         let (_, _, w, h) = self.decode_size();
         let sixel = self.picker.protocol_type() == ProtocolType::Sixel;
         match Playback::start(&self.path, self.pos, w, h, sixel) {
-            Ok(p) => self.playback = Some(p),
+            Ok(p) => (self.playback, self.error) = (Some(p), None),
             Err(e) => self.error = Some(format!("{e:#}")),
         }
         if let Some(a) = &mut self.audio {
@@ -273,8 +282,10 @@ impl VideoView {
         if was_playing {
             self.play();
         } else {
-            match frame_at(&self.path, self.pos, FRAME_PX) {
-                Ok(img) => self.frame = Shown::Image(self.picker.new_resize_protocol(img)),
+            match still(&self.path, self.pos) {
+                Ok(img) => {
+                    (self.frame, self.error) = (Shown::Image(self.picker.new_resize_protocol(img)), None);
+                }
                 Err(e) => self.error = Some(format!("{e:#}")),
             }
         }
@@ -380,7 +391,10 @@ impl ItemView for VideoView {
     }
 
     fn info(&self) -> String {
-        self.info.clone()
+        match self.audio.as_ref().and_then(|a| a.error.as_ref()) {
+            Some(e) => format!("{} · ⚠ no sound: {e}", self.info),
+            None => self.info.clone(),
+        }
     }
 
     fn keys(&self) -> Keys {

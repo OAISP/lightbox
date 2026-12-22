@@ -261,12 +261,16 @@ impl Player {
         }
     }
 
-    /// Returns true while the playhead moves.
+    /// Returns true when the playhead moved or playback ended.
     pub fn tick(&mut self) -> bool {
-        if self.playing() && self.position() >= self.duration() {
+        let was_playing = self.playing();
+        if was_playing && self.position() >= self.duration() {
             self.pause();
+        } else if let Some(e) = self.out.as_mut().and_then(backend::Output::failure) {
+            self.pause();
+            self.error = Some(e);
         }
-        self.playing()
+        was_playing
     }
 }
 
@@ -311,11 +315,19 @@ mod backend {
         Ok((child, stdin, cmd))
     }
 
-    pub struct Output(Child);
+    /// A player that takes no audio for this long has stalled, usually on a sound server that
+    /// stopped responding; without a limit, speech would wait on it forever.
+    const STALL: Duration = Duration::from_secs(3);
+    const SERVER_HINT: &str = "is the sound server running? (check `pactl info`)";
+
+    pub struct Output {
+        child: Child,
+        player: &'static str,
+    }
 
     impl Output {
         pub fn start(pcm: &Pcm, from: usize) -> Result<Self> {
-            let (child, mut stdin, _) = spawn(pcm.rate, pcm.channels)?;
+            let (child, mut stdin, player) = spawn(pcm.rate, pcm.channels)?;
             let samples = pcm.samples.clone();
             std::thread::spawn(move || {
                 for chunk in samples[from.min(samples.len())..].chunks(8192) {
@@ -325,23 +337,24 @@ mod backend {
                     }
                 }
             });
-            Ok(Self(child))
+            Ok(Self { child, player })
+        }
+
+        /// Why the player gave up, if it did.
+        pub fn failure(&mut self) -> Option<String> {
+            let status = self.child.try_wait().ok()??;
+            (!status.success()).then(|| format!("{} exited: {SERVER_HINT}", self.player))
         }
     }
 
     impl Drop for Output {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
     /// Output fed as audio becomes available.
-    /// A player that takes no audio for this long has stalled, usually on a sound server that
-    /// stopped responding; without a limit, speech would wait on it forever.
-    const STALL: Duration = Duration::from_secs(3);
-    const SERVER_HINT: &str = "is the sound server running? (check `pactl info`)";
-
     pub struct Sink {
         child: Child,
         stdin: Option<ChildStdin>,
@@ -424,6 +437,10 @@ mod backend {
             let rate = NonZero::new(pcm.rate).context("zero sample rate")?;
             player.append(SamplesBuffer::new(channels, rate, pcm.samples[from.min(pcm.samples.len())..].to_vec()));
             Ok(Self { player, _sink: sink, channels, rate })
+        }
+
+        pub fn failure(&mut self) -> Option<String> {
+            None
         }
     }
 

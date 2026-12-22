@@ -3,7 +3,7 @@
 use std::io::IsTerminal;
 use std::path::Path;
 
-use crate::launch::{Terminal, which};
+use crate::launch::{Terminal, split_always, which};
 use crate::queue::{Scope, pane_alive};
 use crate::setup::{self, Agent};
 
@@ -93,7 +93,12 @@ pub fn run(project: &Path) {
             row(Mark::Off, "panes", "auto-split off (LIGHTBOX_AUTOSPLIT=0): run `lightbox pane`")
         }
         Some(t) if t.targets_agent_pane() => row(Mark::Good, t.name(), "panes open beside the agent"),
-        Some(t) => row(Mark::Good, t.name(), "panes open with your next prompt (it cannot target a tab)"),
+        Some(t) if split_always() => row(Mark::Good, t.name(), "panes open at once, in whichever tab is focused"),
+        Some(t) => row(
+            Mark::Good,
+            t.name(),
+            "panes open with your next prompt (it cannot target a tab); LIGHTBOX_AUTOSPLIT=always opens them at once",
+        ),
         None => row(Mark::Bad, "panes", "this terminal can't split: run `lightbox pane` in a second tab"),
     }
 

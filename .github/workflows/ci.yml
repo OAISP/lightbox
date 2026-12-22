@@ -55,10 +55,20 @@ jobs:
           grep -q "hook prompt" "$CLAUDE_CONFIG_DIR/settings.json"
           grep -q '"model"' "$CLAUDE_CONFIG_DIR/settings.json"
           "$lb" setup --yes | grep "already set up" > /dev/null
-          "$lb" setup --uninstall --yes > /dev/null
+          # The installed command must run in the shell Claude Code uses (Git Bash on Windows).
+          hook=$(sed -n 's/.*"command": "\(.* hook claude\)".*/\1/p' "$CLAUDE_CONFIG_DIR/settings.json")
+          echo '{}' | bash -c "$hook" 2> hook.err || { echo "hook command failed: $hook"; cat hook.err; exit 1; }
+          # A broken config must not stop an uninstall.
+          echo '[tts' > "$RUNNER_TEMP/broken.toml"
+          LIGHTBOX_CONFIG="$RUNNER_TEMP/broken.toml" "$lb" setup --uninstall --yes > /dev/null
           if grep -q lightbox "$CLAUDE_CONFIG_DIR/settings.json"; then
             echo "uninstall left lightbox hooks behind"; exit 1
           fi
+          # A file setup can't read is left alone, not replaced.
+          printf '\377\376#\0' > "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+          cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" before.md
+          "$lb" setup --yes | grep "CLAUDE.md can't be edited" > /dev/null
+          cmp before.md "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 
           cd "$RUNNER_TEMP"
           printf 'GIF89a' > shot.gif
