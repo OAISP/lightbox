@@ -500,7 +500,7 @@ impl ItemView for CompareView {
 
 /// One image of a gallery at full size.
 enum Focused {
-    Loading(Receiver<StatefulProtocol>),
+    Loading(Receiver<Box<StatefulProtocol>>),
     Ready(Box<StatefulProtocol>),
 }
 
@@ -598,7 +598,7 @@ impl ItemView for GalleryView {
             KeyCode::Enter => {
                 let (tx, rx) = channel();
                 let (path, picker, area) = (self.thumbs[self.sel].0.clone(), self.picker.clone(), self.area);
-                std::thread::spawn(move || open(&path).map(|img| tx.send(encoded(&picker, img, area))));
+                std::thread::spawn(move || open(&path).map(|img| tx.send(Box::new(encoded(&picker, img, area)))));
                 self.focused = Some(Focused::Loading(rx));
             }
             _ => return false,
@@ -609,7 +609,7 @@ impl ItemView for GalleryView {
     fn tick(&mut self) -> bool {
         let Some(Focused::Loading(rx)) = &self.focused else { return false };
         self.focused = match rx.try_recv() {
-            Ok(proto) => Some(Focused::Ready(Box::new(proto))),
+            Ok(proto) => Some(Focused::Ready(proto)),
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => None,
         };
