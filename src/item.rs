@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -40,9 +41,16 @@ fn is_empty_path(p: &Path) -> bool {
     p.as_os_str().is_empty()
 }
 
-/// The enclosing git repository, or `dir` itself, so an agent's `cd` into a subfolder stays in one project.
+/// The enclosing git repository, else the folder Claude Code started in, else `dir` itself, so an agent's
+/// `cd` into a subfolder stays in one project.
 pub fn project_root(dir: &Path) -> PathBuf {
-    dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir).to_path_buf()
+    let repo = dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf);
+    repo.or_else(|| started_in().filter(|s| dir.starts_with(s))).unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// Where the Claude Code session began, which it tells its hooks.
+fn started_in() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 impl Item {
@@ -86,13 +94,31 @@ pub fn kind_for_path(p: &Path) -> Option<Kind> {
     }
 }
 
+/// The file `raw` names, as a path or a `file://` URL, percent-encoded or not.
 pub fn resolve(base: &Path, raw: &str) -> PathBuf {
     let raw = raw.trim();
-    let p = match raw.strip_prefix("~/") {
-        Some(rest) => home_dir().map_or_else(|| PathBuf::from(raw), |h| h.join(rest)),
-        None => PathBuf::from(raw.strip_prefix("file://").unwrap_or(raw)),
+    let plain = match raw.strip_prefix("file://") {
+        // `file:///C:/x.png`
+        Some(p) if cfg!(windows) => p.trim_start_matches('/'),
+        Some(p) => p,
+        None => raw,
     };
-    if p.is_absolute() { p } else { base.join(p) }
+    let find = |raw: &str| bases(base).iter().map(|b| b.join(expand_home(raw))).find(|p| p.exists());
+    find(plain)
+        .or_else(|| find(&percent_decode_str(plain).decode_utf8_lossy()))
+        .unwrap_or_else(|| base.join(expand_home(plain)))
+}
+
+fn expand_home(raw: &str) -> PathBuf {
+    raw.strip_prefix("~/").and_then(|rest| Some(home_dir()?.join(rest))).unwrap_or_else(|| raw.into())
+}
+
+/// Folders a relative path may start from: `base`, then each one above it up to the project's, since
+/// agents `cd` into subfolders and go on naming files from where they started.
+fn bases(base: &Path) -> Vec<PathBuf> {
+    let root = project_root(base);
+    let up = base.ancestors().take_while(|d| d.starts_with(&root)).map(Path::to_path_buf);
+    up.chain(started_in()).collect()
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -106,17 +132,24 @@ pub fn expand(raw: &[String], base: &Path) -> Vec<PathBuf> {
     for r in raw {
         let p = resolve(base, r);
         if r.contains(['*', '?', '[']) && !p.exists() {
-            let root = p.ancestors().find(|a| a.is_dir()).unwrap_or(base);
-            let pattern =
-                Path::new(&glob::Pattern::escape(&root.to_string_lossy())).join(p.strip_prefix(root).unwrap_or(&p));
-            let mut hits: Vec<_> = glob::glob(&pattern.to_string_lossy()).into_iter().flatten().flatten().collect();
-            hits.sort();
-            paths.extend(hits);
+            let hits = bases(base).iter().map(|b| glob_files(&b.join(expand_home(r.trim())))).find(|h| !h.is_empty());
+            paths.extend(hits.unwrap_or_default());
         } else {
             paths.push(p);
         }
     }
     paths
+}
+
+/// The files matching `pattern`, sorted. Its existing folders are taken literally.
+fn glob_files(pattern: &Path) -> Vec<PathBuf> {
+    let root = pattern.ancestors().find(|a| a.is_dir()).unwrap_or(Path::new(""));
+    let rest = pattern.strip_prefix(root).unwrap_or(pattern);
+    let pattern = Path::new(&glob::Pattern::escape(&root.to_string_lossy())).join(rest);
+    let found = glob::glob(&pattern.to_string_lossy()).into_iter().flatten().flatten();
+    let mut files: Vec<_> = found.filter(|p| p.is_file()).collect();
+    files.sort();
+    files
 }
 
 /// Builds one item from paths, inferring the kind when not given (several files become a gallery).
@@ -134,37 +167,58 @@ pub fn from_paths(kind: Option<Kind>, raw: &[String], base: &Path, source: &str)
 }
 
 static BACKTICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new("`+").unwrap());
-static MD_IMAGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"([^"]*)")?\s*\)"#).unwrap());
-static DIRECTIVE: LazyLock<Regex> =
-    // A kind has at least two letters: `C:` starts a Windows path.
-    LazyLock::new(|| {
-        Regex::new(r#"^\s*(?:(\w{2,})\s*:\s*)?(.*?)\s*(?:@\s*([\d:.]+)s?)?\s*(?:"([^"]*)")?\s*$"#).unwrap()
-    });
+/// Looser than CommonMark, as agents are: paths may hold spaces and one level of parentheses, and titles
+/// may hold unescaped quotes.
+static MD_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?x)
+        !\[ (?<alt> (?: \\. | \[[^\[\]]*\] | [^\[\]\\] )* ) \]
+        \( \s*
+        (?: <(?<quoted>[^<>\n]+)> | (?<bare> (?: \([^()\n]*\) | [^()<>"\n] )+? ) )
+        (?: \s+ (?: "(?<double> (?: [^\n] | \n[^\n] )*? )" | '(?<single> (?: [^\n] | \n[^\n] )*? )' ) )?
+        \s* \)"#,
+    )
+    .unwrap()
+});
+// A kind has at least two letters: `C:` starts a Windows path.
+static KIND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\w{2,})\s*:").unwrap());
+static DIRECTIVE: LazyLock<Regex> = LazyLock::new(|| {
+    const TIME: &str = r"(?:\s*@\s*([\d:.]+)s?)?";
+    Regex::new(&format!(r#"^(.*?[^|\s]){TIME}(?:\s+"(.*)")?{TIME}$"#)).unwrap()
+});
+static LIST_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\s>]*(?:[-*+]|\d{1,9}[.)])[ \t]+)+").unwrap());
 
-/// The reply without fenced or inline code, where markup is quoted rather than meant.
-pub fn prose(text: &str) -> String {
-    strip_code_spans(&split_fences(text).0)
+/// The reply with its code blanked out, since markup there is quoted rather than meant, and the bodies of
+/// its ```review blocks. Blanks are as long as the code, so a match sits at the same place in the reply.
+pub fn mask_code(text: &str) -> (String, Vec<String>) {
+    let (mut masked, mut reviews) = (String::with_capacity(text.len()), Vec::new());
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let content = LIST_MARKER.find(line).map_or(line, |m| &line[m.end()..]);
+        let Some((open, info)) = fence(content) else {
+            masked.push_str(line);
+            continue;
+        };
+        masked.push_str(&blank(line));
+        let mut body = String::new();
+        for line in lines.by_ref() {
+            masked.push_str(&blank(line));
+            // As in CommonMark, only a fence at least as long closes one, so a longer one can quote a shorter.
+            if fence(line).is_some_and(|(run, rest)| rest.is_empty() && run.starts_with(open)) {
+                break;
+            }
+            body.push_str(line);
+        }
+        if info == "review" {
+            reviews.push(body);
+        }
+    }
+    (mask_code_spans(&masked), reviews)
 }
 
-/// Splits a reply into the text outside its code fences and the bodies of its ```review blocks.
-/// As in CommonMark, only a fence at least as long closes one, so a longer fence can quote a shorter one.
-fn split_fences(text: &str) -> (String, Vec<String>) {
-    let (mut outside, mut reviews) = (String::new(), Vec::new());
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if let Some((open, info)) = fence(line) {
-            let closes = |l: &str| fence(l).is_some_and(|(run, rest)| rest.is_empty() && run.starts_with(open));
-            let body: Vec<&str> = lines.by_ref().take_while(|l| !closes(l)).collect();
-            if info == "review" {
-                reviews.push(body.join("\n"));
-            }
-        } else {
-            outside.push_str(line);
-        }
-        outside.push('\n');
-    }
-    (outside, reviews)
+/// As many bytes of spaces, keeping line breaks.
+fn blank(text: &str) -> String {
+    text.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }).collect()
 }
 
 /// The run of backticks or tildes that makes `line` a code fence, and the text after it.
@@ -176,20 +230,19 @@ fn fence(line: &str) -> Option<(&str, &str)> {
     (run.len() >= 3 && !inline).then(|| (run, info.trim()))
 }
 
-/// Drops inline code: a run of backticks up to the next run of the same length in its paragraph.
-fn strip_code_spans(text: &str) -> String {
-    let (mut out, mut rest) = (String::new(), text);
+/// Blanks inline code: a run of backticks up to the next run of the same length in its paragraph.
+fn mask_code_spans(text: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(open) = BACKTICKS.find(rest) {
         out.push_str(&rest[..open.start()]);
-        let body = &rest[open.end()..];
-        let paragraph = body.split("\n\n").next().unwrap_or_default();
-        match BACKTICKS.find_iter(paragraph).find(|m| m.len() == open.len()) {
-            Some(close) => rest = &body[close.end()..],
-            None => {
-                out.push_str(open.as_str());
-                rest = body;
-            }
+        let paragraph = rest[open.end()..].split("\n\n").next().unwrap_or_default();
+        let close = BACKTICKS.find_iter(paragraph).find(|m| m.len() == open.len());
+        let end = open.end() + close.map_or(0, |m| m.end());
+        match close {
+            Some(_) => out.push_str(&blank(&rest[open.start()..end])),
+            None => out.push_str(open.as_str()),
         }
+        rest = &rest[end..];
     }
     out + rest
 }
@@ -198,11 +251,15 @@ fn strip_code_spans(text: &str) -> String {
 /// In a block, any line that isn't media becomes the note of the media line above it.
 pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
-    let (outside, reviews) = split_fences(text);
+    let (masked, reviews) = mask_code(text);
     for block in &reviews {
         let start = items.len();
         for line in block.lines() {
-            if let Some(it) = parse_directive(line, base, source) {
+            // `  Image: the header is aligned` under an item is prose about it.
+            let is_note = |it: &Item| {
+                items.len() > start && line.starts_with([' ', '\t']) && !it.paths.iter().any(|p| p.exists())
+            };
+            if let Some(it) = parse_directive(line, base, source).filter(|it| !is_note(it)) {
                 items.push(it);
             } else if let (Some(last), text) = (items[start..].last_mut(), line.trim())
                 && !text.is_empty()
@@ -215,8 +272,8 @@ pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
             }
         }
     }
-    for m in MD_IMAGE.captures_iter(&strip_code_spans(&outside)) {
-        let raw = m.get(2).or(m.get(3)).unwrap().as_str();
+    for m in MD_IMAGE.captures_iter(&masked) {
+        let raw = m.name("quoted").or(m.name("bare")).unwrap().as_str();
         if raw.contains("://") && !raw.starts_with("file://") || raw.starts_with("data:") {
             continue;
         }
@@ -226,19 +283,21 @@ pub fn parse_markup(text: &str, base: &Path, source: &str) -> Vec<Item> {
             continue;
         }
         let mut it = Item::new(kind, vec![path], source);
-        it.title = Some(m[1].trim().to_string()).filter(|t| !t.is_empty());
-        it.note = m.get(4).map(|n| n.as_str().to_string());
+        // From the reply itself, so code in them survives.
+        let words = |m: regex::Match| text[m.range()].trim().replace("\\\"", "\"");
+        it.title = m.name("alt").map(words).filter(|t| !t.is_empty());
+        it.note = m.name("double").or(m.name("single")).map(words);
         items.push(it);
     }
     items
 }
 
 fn parse_directive(line: &str, base: &Path, source: &str) -> Option<Item> {
-    if line.trim().is_empty() {
-        return None;
-    }
-    let c = DIRECTIVE.captures(line)?;
-    let kind = match c.get(1).map(|m| m.as_str().to_ascii_lowercase()).as_deref() {
+    let line = line.trim();
+    let line = LIST_MARKER.find(line).map_or(line, |m| &line[m.end()..]);
+    let prefix = KIND.captures(line).filter(|_| !line.starts_with("file://"));
+    let rest = line[prefix.as_ref().map_or(0, |c| c[0].len())..].trim();
+    let kind = match prefix.map(|c| c[1].to_ascii_lowercase()).as_deref() {
         None => None,
         Some("image" | "img" | "gif") => Some(Kind::Image),
         Some("audio" | "sound") => Some(Kind::Audio),
@@ -247,14 +306,16 @@ fn parse_directive(line: &str, base: &Path, source: &str) -> Option<Item> {
         Some("gallery" | "grid") => Some(Kind::Gallery),
         Some(_) => return None,
     };
-    let raw: Vec<String> = c[2].split('|').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let c = DIRECTIVE.captures(rest)?;
+    let paths = c[1].split('|').map(|s| s.trim().trim_matches(['"', '`']).to_string());
+    let raw: Vec<String> = paths.filter(|s| !s.is_empty()).collect();
     let mut item = from_paths(kind, &raw, base, source)?;
     // Without a `kind:` prefix only existing files count, so prose mentioning a file stays a note.
     if kind.is_none() && !item.paths.iter().all(|p| p.is_file()) {
         return None;
     }
-    item.at = c.get(3).and_then(|m| parse_time(m.as_str()));
-    item.title = c.get(4).map(|m| m.as_str().to_string());
+    item.at = c.get(2).or(c.get(4)).and_then(|m| parse_time(m.as_str()));
+    item.title = c.get(3).map(|m| m.as_str().to_string());
     Some(item)
 }
 
@@ -319,6 +380,7 @@ mod tests {
             "> ```\n> ![x](a.png)\n> ```",
             "```\nunclosed ![x](a.png)",
             "``![x](a.png)`` and `` `![x](a.png)` ``",
+            "1. ```md\n   ![x](a.png)\n   ```",
         ];
         let d = fixture();
         for text in quoted {
@@ -326,6 +388,58 @@ mod tests {
         }
         let meant = "```sh\nls\n```\nit`s ![x](a.png)\n\n~~~\ncode\n~~~\n```inline``` ![y](b.png)";
         assert_eq!(parse_markup(meant, &d.0, "t").len(), 2);
+    }
+
+    #[test]
+    fn loosely_written_markup_is_understood() {
+        let d = fixture();
+        for f in ["my shot.png", "shot(1).png", "截图.png"] {
+            d.touch(f);
+        }
+        let one = |text: &str| {
+            let mut items = parse_markup(text, &d.0, "t");
+            assert_eq!(items.len(), 1, "{text}");
+            let it = items.remove(0);
+            (file_name(&it.paths[0]), it.title, it.note, it.at)
+        };
+        let file = |f: &str| format!("file://{}/{f}", d.0.display());
+        for (text, name) in [
+            ("![](my%20shot.png)", "my shot.png"),
+            ("![](my shot.png)", "my shot.png"),
+            ("![](shot(1).png)", "shot(1).png"),
+            ("![](%E6%88%AA%E5%9B%BE.png)", "截图.png"),
+            (&format!("![]({})", file("my%20shot.png")), "my shot.png"),
+            (&format!("```review\n{}\n```", file("a.png")), "a.png"),
+            ("```review\nimage: \"my shot.png\"\n```", "my shot.png"),
+            ("1. ```sh\n   ls\n   ```\n![](a.png)", "a.png"),
+            ("- ```review\n  image: a.png\n  ```", "a.png"),
+            ("```review\n- image: `a.png`\n```", "a.png"),
+        ] {
+            assert_eq!(one(text).0, name, "{text}");
+        }
+        let s = |t: &str| Some(t.to_string());
+        let (_, title, note, _) = one(r#"![app/[slug] page](a.png "the "Save" button, run `make`")"#);
+        assert_eq!((title, note), (s("app/[slug] page"), s(r#"the "Save" button, run `make`"#)));
+        assert_eq!(one("![x](a.png 'it moved')").2, s("it moved"));
+        assert_eq!(one("```review\nvideo: demo.mp4 \"The \"new\" one\" @ 0:04\n```").1, s("The \"new\" one"));
+        assert_eq!(one("```review\nvideo: demo.mp4 \"T\" @ 0:04\n```").3, Some(4.0));
+        assert_eq!(
+            one("```review\nimage: a.png\n  Image: aligned now.\n  Done.\n```").2,
+            s("Image: aligned now.\nDone.")
+        );
+        let pair = parse_markup("```review\ncompare: \"my shot.png\" | \"a.png\" \"T\"\n```", &d.0, "t");
+        assert_eq!((pair[0].paths.len(), pair[0].title.as_deref()), (2, Some("T")));
+    }
+
+    #[test]
+    fn paths_may_start_from_the_project() {
+        let d = fixture();
+        d.touch(".git/HEAD");
+        d.touch("web/src/z.png");
+        let from = d.0.join("web/src");
+        let text = "![](icons/x.png) ![](z.png)\n```review\ngallery: icons/*\n```";
+        let items = parse_markup(text, &from, "t");
+        assert_eq!(items.iter().map(|i| i.paths.len()).collect::<Vec<_>>(), [2, 1, 1]);
     }
 
     #[test]

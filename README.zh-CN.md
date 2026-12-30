@@ -56,7 +56,7 @@ gallery: icons/*.png
 ````
 
 - **类型：** `image`、`audio`、`video`、`compare` 和 `gallery`。不写前缀时按扩展名判断。
-- **路径：** 相对于会话目录解析。
+- **路径：** 先相对于智能体的当前目录解析，再逐级向上直到项目根目录。
 - **会被跳过的：** 不存在的文件，以及其他代码块或行内代码中的内容。
 
 在终端或脚本中：
@@ -74,7 +74,8 @@ lightbox parse < reply.md
 | 终端 | 何时打开 |
 |---|---|
 | tmux、WezTerm、iTerm2、kitty（需开启远程控制） | 媒体到达时 |
-| Windows Terminal、zellij | 项目首次出现媒体后，在你下次提交提示词时打开（它们只能拆分当前聚焦的标签页；设置 `LIGHTBOX_AUTOSPLIT=always` 则不等待） |
+| Windows Terminal（WSL） | 媒体到达且智能体的标签页在最前时打开；否则等你切回该标签页时打开 |
+| Windows Terminal（非 WSL）、zellij | 项目首次出现媒体后，在你下次提交提示词时打开，Codex 则在回合结束时打开（它们只能拆分当前聚焦的标签页；设置 `LIGHTBOX_AUTOSPLIT=always` 则不等待） |
 | 其他终端 | 在另一个标签页中运行 `lightbox pane` |
 
 - **每个项目一个面板**（以所在的 git 仓库为准）；`lightbox pane --all` 显示所有项目。
@@ -184,7 +185,7 @@ curl -sf --data-binary @- https://images.internal/generate -o "$LIGHTBOX_OUT/out
 | 变量 | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | 强制使用 `kitty`、`iterm2`、`sixel` 或 `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT` | `0`：不自动拆分终端，手动运行 `lightbox pane`；`always`：在 Windows Terminal 和 zellij 中，媒体一到达就拆分当前聚焦的标签页 |
+| `LIGHTBOX_AUTOSPLIT` | `0`：不自动拆分终端，手动运行 `lightbox pane`；`always`：在 zellij 和 Windows Terminal（非 WSL）中，媒体一到达就拆分当前聚焦的标签页 |
 | `LIGHTBOX_TTS=off` | 关闭语音 |
 | `LIGHTBOX_CONFIG` | 配置文件路径 |
 | `LIGHTBOX_HOME` | 状态目录（默认 `$XDG_STATE_HOME/lightbox`；macOS 为 `~/Library/Application Support/lightbox`；Windows 为 `%LOCALAPPDATA%\lightbox`） |

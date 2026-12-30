@@ -9,6 +9,7 @@ mod queue;
 mod setup;
 mod speak;
 mod tags;
+mod wt;
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -97,6 +98,15 @@ enum Cmd {
     /// Background work for a reply: its tags and speech, read from stdin.
     #[command(hide = true)]
     Act { project: PathBuf },
+    /// Opens the pane in an agent's Windows Terminal tab once that is in front.
+    #[command(hide = true)]
+    SplitTab {
+        project: PathBuf,
+        tty: PathBuf,
+        leader: u32,
+        #[arg(long)]
+        front_if_lost: bool,
+    },
     /// Empty the queue.
     Clear,
 }
@@ -134,7 +144,7 @@ fn main() -> Result<()> {
                     std::env::set_current_dir(&p).with_context(|| format!("open {}", p.display()))?;
                     item::project_root(&std::env::current_dir()?)
                 }
-                Some(p) => p,
+                Some(p) => item::project_root(&p.components().collect::<PathBuf>()),
                 None => project,
             };
             let scope = if all { queue::Scope::All } else { queue::Scope::Project(project) };
@@ -195,8 +205,16 @@ fn main() -> Result<()> {
                 tags::in_background(&text, &project);
                 // Replies can quote examples or mention files that don't exist; only real media is shown.
                 let mut items = item::parse_markup(&text, &cwd, &host);
-                items.retain(|it| it.paths.iter().all(|p| p.is_file()));
-                deliver(&items, &project, false)
+                for it in items.iter_mut().filter(|it| it.kind == Kind::Gallery) {
+                    it.paths.retain(|p| p.is_file());
+                }
+                items.retain(|it| !it.paths.is_empty() && it.paths.iter().all(|p| p.is_file()));
+                deliver(&items, &project, false)?;
+                // Codex has no hook for the next prompt, where panes wait to open in some terminals.
+                if host == "codex" {
+                    launch::ensure_pane(&project, launch::Trigger::TurnEnd);
+                }
+                Ok(())
             });
             if let Err(e) = done {
                 eprintln!("lightbox: {e:#}");
@@ -242,6 +260,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Clear => queue::clear(),
+        Cmd::SplitTab { project, tty, leader, front_if_lost } => {
+            tags::record("pane", &wt::split_tab(&project, &launch::Session { tty, leader }, front_if_lost));
+            Ok(())
+        }
     }
 }
 

@@ -92,6 +92,9 @@ pub fn run(project: &Path) {
         _ if std::env::var_os("LIGHTBOX_AUTOSPLIT").is_some_and(|v| v == "0") => {
             row(Mark::Off, "panes", "auto-split off (LIGHTBOX_AUTOSPLIT=0): run `lightbox pane`")
         }
+        Some(t) if t.finds_agent_tab() => {
+            row(Mark::Good, t.name(), "panes open in the agent's tab, once you are at it")
+        }
         Some(t) if t.targets_agent_pane() => row(Mark::Good, t.name(), "panes open beside the agent"),
         Some(t) if split_always() => row(Mark::Good, t.name(), "panes open at once, in whichever tab is focused"),
         Some(t) => row(

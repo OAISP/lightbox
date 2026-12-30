@@ -56,7 +56,7 @@ gallery: icons/*.png
 ````
 
 - **Kinds:** `image`, `audio`, `video`, `compare` and `gallery`. Without a prefix, the kind comes from the file extension.
-- **Paths** resolve against the session's directory.
+- **Paths** resolve against the agent's current directory, then the folders above it up to the project's.
 - **Skipped:** missing files, and anything inside other code blocks or inline code.
 
 From a shell or a script:
@@ -74,7 +74,8 @@ The pane splits the agent's own terminal pane, even after you switch tabs:
 | Terminal | Opens |
 |---|---|
 | tmux, WezTerm, iTerm2, kitty (remote control on) | when media arrives |
-| Windows Terminal, zellij | after a project's first media, with your next prompt (they can only split the focused tab; `LIGHTBOX_AUTOSPLIT=always` doesn't wait) |
+| Windows Terminal with WSL | when media arrives and the agent's tab is in front; otherwise once you go back to it |
+| Windows Terminal without WSL, zellij | after a project's first media, with your next prompt, or for Codex as its turn ends (they can only split the focused tab; `LIGHTBOX_AUTOSPLIT=always` doesn't wait) |
 | anything else | run `lightbox pane` in a second tab |
 
 - **One pane per project** (the enclosing git repo); `lightbox pane --all` shows every project.
@@ -184,7 +185,7 @@ Keys go under their section header, as in the examples above.
 | Variable | |
 |---|---|
 | `LIGHTBOX_PROTOCOL` | force `kitty`, `iterm2`, `sixel` or `halfblocks` |
-| `LIGHTBOX_AUTOSPLIT` | `0`: never split, run `lightbox pane` yourself; `always`: in Windows Terminal and zellij, split as soon as media arrives, in whichever tab is focused |
+| `LIGHTBOX_AUTOSPLIT` | `0`: never split, run `lightbox pane` yourself; `always`: in zellij, and Windows Terminal without WSL, split as soon as media arrives, in whichever tab is focused |
 | `LIGHTBOX_TTS=off` | mute speech |
 | `LIGHTBOX_CONFIG` | the config file path |
 | `LIGHTBOX_HOME` | the state directory (default `$XDG_STATE_HOME/lightbox`, `~/Library/Application Support/lightbox` on macOS, `%LOCALAPPDATA%\lightbox` on Windows) |

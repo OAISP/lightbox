@@ -73,13 +73,22 @@ fn probe(path: &Path) -> Result<Meta> {
     let v: Value = serde_json::from_slice(&out.stdout).context("ffprobe output")?;
     let streams = v["streams"].as_array().context("no streams")?;
     let video = streams.iter().find(|s| s["codec_type"] == "video").context("no video stream")?;
+    let duration = v["format"]["duration"].as_str().and_then(|d| d.parse().ok());
     Ok(Meta {
-        duration: v["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0),
+        duration: duration.or_else(|| last_packet(path)).unwrap_or(0.0),
         width: video["width"].as_u64().unwrap_or(0) as u32,
         height: video["height"].as_u64().unwrap_or(0) as u32,
         codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
         has_audio: streams.iter().any(|s| s["codec_type"] == "audio"),
     })
+}
+
+/// The length of a file that doesn't state one, such as a browser's recording.
+fn last_packet(path: &Path) -> Option<f64> {
+    let args = ["-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0"];
+    let out = Command::new("ffprobe").args(args).arg(path).output().ok()?;
+    let times = String::from_utf8_lossy(&out.stdout);
+    times.lines().filter_map(|l| l.trim_end_matches(',').parse::<f64>().ok()).reduce(f64::max)
 }
 
 fn frame_at(path: &Path, t: f64, max_w: u32) -> Result<DynamicImage> {
@@ -300,7 +309,8 @@ impl VideoView {
         let was_playing = self.playing();
         self.stop();
         self.pos = t.clamp(0.0, self.meta.duration);
-        if was_playing {
+        // At the end, `play` would start over.
+        if was_playing && self.pos < self.meta.duration - 0.1 {
             self.play();
         } else if self.seeking.is_none() {
             self.decode_still();
@@ -337,6 +347,12 @@ impl VideoView {
             self.decode_still();
         }
         true
+    }
+
+    /// Whether the last playback frame is now too big to draw.
+    fn outgrown(&self) -> bool {
+        let area = self.frame_area;
+        matches!(self.frame, Shown::Sixel { cols, rows, .. } if cols > area.width || rows > area.height)
     }
 
     fn strip_index(&self) -> usize {
@@ -395,12 +411,14 @@ impl ItemView for VideoView {
             KeyCode::Right | KeyCode::Char('l') => self.seek(self.pos + step),
             KeyCode::Left | KeyCode::Char('h') => self.seek(self.pos - step),
             KeyCode::Char(']') => {
-                let i = (self.strip_index() + 1).min(self.strip.len().saturating_sub(1));
-                self.seek(self.strip.get(i).map_or(self.pos, |s| s.0));
+                if let Some(t) = self.strip.iter().map(|s| s.0).find(|t| *t > self.pos + 0.05) {
+                    self.seek(t);
+                }
             }
             KeyCode::Char('[') => {
-                let i = self.strip_index().saturating_sub(1);
-                self.seek(self.strip.get(i).map_or(self.pos, |s| s.0));
+                // While playing, the frame just jumped to is already a moment ago.
+                let margin = if self.playing() { 1.0 } else { 0.05 };
+                self.seek(self.strip.iter().map(|s| s.0).rfind(|t| *t < self.pos - margin).unwrap_or(0.0));
             }
             KeyCode::Home | KeyCode::Char('0') => self.seek(0.0),
             _ => return false,
@@ -412,7 +430,12 @@ impl ItemView for VideoView {
     fn tick(&mut self) -> bool {
         let arrived = self.receive();
         let (cols, rows, ..) = self.decode_size();
-        let Some(p) = &mut self.playback else { return arrived };
+        let Some(p) = &mut self.playback else {
+            if self.outgrown() && self.seeking.is_none() && self.error.is_none() {
+                self.decode_still();
+            }
+            return arrived;
+        };
         let second = self.pos as u64;
         self.pos = p.position().min(self.meta.duration);
         if p.cells != (cols, rows) {
@@ -421,17 +444,14 @@ impl ItemView for VideoView {
         }
         let mut changed = arrived || self.pos as u64 != second;
         let mut latest = None;
-        loop {
+        let ended = loop {
             match p.frames.try_recv() {
                 Ok(img) => latest = Some(img),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.stop();
-                    self.pos = self.meta.duration;
-                    return true;
-                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
-        }
+        };
+        let failed = ended && !p.child.wait().is_ok_and(|s| s.success());
         if let Some(frame) = latest {
             self.frame = match frame {
                 Decoded::Sixel(data) => Shown::Sixel { data, cols, rows },
@@ -440,7 +460,18 @@ impl ItemView for VideoView {
             changed = true;
         }
         if let Some(a) = &mut self.audio {
-            a.tick();
+            changed |= a.tick() && ended;
+        }
+        if failed {
+            self.stop();
+            self.error = Some("ffmpeg couldn't play the file".into());
+            return true;
+        }
+        // Sound can outlast the picture.
+        if ended && !self.audio.as_ref().is_some_and(Player::playing) {
+            self.stop();
+            self.pos = self.meta.duration;
+            return true;
         }
         changed
     }

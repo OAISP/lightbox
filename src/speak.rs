@@ -179,12 +179,13 @@ pub fn extract(reply: &str) -> Vec<Speech> {
     let mut out: Vec<Speech> = Vec::new();
     for call in crate::tags::find(reply, &["speak"]) {
         let voice = call.attr("voice").map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+        let text = call.text.replace('`', "");
         match out.last_mut() {
             Some(last) if last.voice == voice => {
                 last.text.push_str("\n\n");
-                last.text.push_str(&call.text);
+                last.text.push_str(&text);
             }
-            _ => out.push(Speech { voice, text: call.text }),
+            _ => out.push(Speech { voice, text }),
         }
     }
     out

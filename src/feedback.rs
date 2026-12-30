@@ -2,7 +2,7 @@
 //! An append-only log per project plus the byte offset already delivered.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -82,7 +82,13 @@ pub fn all(project: &Path) -> Vec<Feedback> {
 
 /// Feedback not yet handed to the agent; marks it delivered.
 pub fn take_pending(project: &Path) -> Vec<Feedback> {
-    let Ok(text) = fs::read_to_string(log(project)) else { return Vec::new() };
+    let Ok(mut file) = fs::File::open(log(project)) else { return Vec::new() };
+    // Agents' hooks can run at the same moment; each entry goes to one of them.
+    let _ = file.lock();
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
     let from: usize = fs::read_to_string(offset_file(project)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
     let from = if from > text.len() { 0 } else { from };
     let _ = fs::write(offset_file(project), text.len().to_string());
