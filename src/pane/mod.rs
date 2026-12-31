@@ -18,6 +18,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use image::DynamicImage;
+use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Style, Stylize};
@@ -38,6 +39,8 @@ pub const DIM: Color = Color::Gray;
 const BACKLOG: usize = 50;
 const POLL_EVERY: Duration = Duration::from_millis(250);
 const FRAME: Duration = Duration::from_millis(33);
+/// How long after an item replaces another a verdict was probably meant for the old one.
+const JUST_SWITCHED: Duration = Duration::from_millis(500);
 
 pub type Keys = Vec<(&'static str, &'static str)>;
 
@@ -78,7 +81,7 @@ fn load(item: &Item, picker: &Picker, area: Size) -> Result<Loaded> {
             let second = item.paths.get(1).ok_or_else(|| anyhow!("nothing to compare with"))?;
             Loaded::View(Box::new(visual::CompareView::open([first.clone(), second.clone()], picker, area)?))
         }
-        Kind::Gallery => Loaded::View(Box::new(visual::GalleryView::open(&item.paths, picker, area))),
+        Kind::Gallery => Loaded::View(Box::new(visual::GalleryView::open(&item.paths, picker, area)?)),
         Kind::Audio => {
             let (clip, peaks) = audio::Clip::scan(first)?;
             Loaded::Audio(clip, peaks)
@@ -123,6 +126,8 @@ struct App {
     /// The agent's terminal session; the pane closes when it ends.
     watch: Option<u32>,
     quit_by_user: bool,
+    /// When new media last replaced the item on screen.
+    switched: Option<Instant>,
     /// The terminal's size.
     screen: Size,
 }
@@ -134,6 +139,13 @@ pub fn run(scope: queue::Scope, watch: Option<u32>) -> Result<()> {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
     }
     let mut terminal = ratatui::init();
+    // A crash in a background thread is reported in the pane, so it must not restore the terminal under it.
+    let (restore, ui) = (std::panic::take_hook(), std::thread::current().id());
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == ui {
+            restore(info);
+        }
+    }));
     // Without it, a pasted line break would submit the comment and the rest would run as keys.
     let _ = crossterm::execute!(std::io::stdout(), event::EnableBracketedPaste);
     // Claim and draw the pane before detection, which waits up to 2 s where the terminal doesn't answer.
@@ -229,6 +241,7 @@ impl App {
             reviews,
             watch,
             quit_by_user: false,
+            switched: None,
             help: false,
             reader,
             sel: 0,
@@ -275,7 +288,9 @@ impl App {
                 // so image redraws don't flash. Terminals without mode 2026 ignore it.
                 crossterm::queue!(terminal.backend_mut(), crossterm::terminal::BeginSynchronizedUpdate)?;
                 if std::mem::take(&mut self.needs_clear) {
-                    terminal.clear()?;
+                    // Not `terminal.clear()`, which asks where the cursor is and fails if the terminal answers late.
+                    terminal.backend_mut().clear()?;
+                    terminal.swap_buffers();
                 }
                 terminal.draw(|f| self.draw(f))?;
                 crossterm::execute!(terminal.backend_mut(), crossterm::terminal::EndSynchronizedUpdate)?;
@@ -325,6 +340,7 @@ impl App {
             // Open a new set at its first item so the user steps forward through it.
             let last = self.items.len() - 1;
             self.select(self.set_range(last).start);
+            self.switched = Some(Instant::now());
         } else {
             self.unseen += added;
         }
@@ -410,6 +426,10 @@ impl App {
         if ctrl && code == KeyCode::Char('c') {
             return false;
         }
+        // Not the plain key it is held with: Ctrl+X must not reject.
+        if ctrl {
+            return true;
+        }
         if std::mem::take(&mut self.help) {
             self.needs_clear = true;
             return code != KeyCode::Char('q');
@@ -429,6 +449,9 @@ impl App {
             KeyCode::Char('?') => {
                 self.help = true;
                 self.needs_clear = true;
+            }
+            KeyCode::Char('a' | 'x') if self.switched.is_some_and(|t| t.elapsed() < JUST_SWITCHED) => {
+                self.flash("new item just arrived · press again to review it".into());
             }
             KeyCode::Char('a') => self.review(Verdict::Approved, None),
             KeyCode::Char('x') => self.review(Verdict::Rejected, None),
@@ -499,7 +522,7 @@ impl App {
     }
 
     fn goto(&mut self, i: usize) {
-        if i != self.sel || !matches!(self.slot, Slot::Ready(_)) {
+        if i != self.sel || matches!(self.slot, Slot::Empty | Slot::Failed(_)) {
             self.follow &= self.set_range(i).end == self.items.len();
             self.select(i);
         }
@@ -566,7 +589,7 @@ impl App {
                 info,
             );
             self.draw_list(f, body, cursor);
-            f.render_widget(self.footer(), foot);
+            f.render_widget(self.footer(foot.width), foot);
             return;
         }
         if let Some(n) = note {
@@ -596,7 +619,7 @@ impl App {
                 v.render(f, body);
             }
         }
-        f.render_widget(self.footer(), foot);
+        f.render_widget(self.footer(foot.width), foot);
     }
 
     fn help_text(&self) -> Text<'static> {
@@ -702,13 +725,16 @@ impl App {
         Line::from(spans)
     }
 
-    fn footer(&self) -> Line<'static> {
+    fn footer(&self, width: u16) -> Line<'static> {
         if let Some(text) = &self.input {
-            return Line::from(vec![
-                Span::raw(" comment: ").fg(ACCENT),
-                Span::raw(format!("{text}▏")),
-                Span::raw("  enter send · esc cancel").fg(DIM),
-            ]);
+            let label = Span::raw(" comment: ").fg(ACCENT);
+            let typed = Span::raw(tail(text, (width as usize).saturating_sub(label.width() + 1)) + "▏");
+            let mut line = Line::from(vec![label, typed]);
+            let hint = Span::raw("  enter send · esc cancel").fg(DIM);
+            if line.width() + hint.width() <= width as usize {
+                line.push_span(hint);
+            }
+            return line;
         }
         if let Some((msg, _)) = &self.flash {
             return Line::from(format!(" {msg}")).fg(Color::Green);
@@ -860,6 +886,15 @@ pub fn truncate(s: &str, max: usize) -> String {
     keep + "…"
 }
 
+/// The end of `s` that fits in `max` columns.
+fn tail(s: &str, max: usize) -> String {
+    if Span::raw(s).width() <= max {
+        return s.to_string();
+    }
+    let cut = s.char_indices().map(|(i, _)| i).find(|&i| Span::raw(&s[i..]).width() < max).unwrap_or(s.len());
+    format!("…{}", &s[cut..])
+}
+
 /// Clipboard via OSC 52: works locally, over SSH and through tmux in most terminals.
 fn copy_osc52(text: &str) {
     let b64 = base64::engine::general_purpose::STANDARD.encode(text);
@@ -905,6 +940,11 @@ mod tests {
         std::fs::write(&spool, line(1) + &line(2) + &line(3)).unwrap();
         assert!(app.ingest());
         assert_eq!(app.items[app.sel].batch, 3);
+
+        // Neither a chord nor a key meant for the item just replaced is a verdict.
+        app.on_key(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        app.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(app.reviews.is_empty());
         std::fs::remove_file(&spool).unwrap();
     }
 
@@ -915,5 +955,6 @@ mod tests {
         assert_eq!((rows("short"), rows("请检查这个图标的位置"), rows("sevenish sevenish")), (1, 2, 2));
         assert_eq!(rows(&"long ".repeat(50)), 6);
         assert_eq!(truncate("请检查图标", 6), "请检…");
+        assert_eq!((tail("fits", 4).as_str(), tail("请检查图标", 6).as_str()), ("fits", "…图标"));
     }
 }

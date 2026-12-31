@@ -10,6 +10,8 @@ use crate::queue::{self, Scope, pane_alive};
 pub enum PaneState {
     Running,
     Opened(&'static str),
+    /// Opens as soon as the agent's tab is in front.
+    AtTab,
     Deferred,
     Manual,
 }
@@ -19,6 +21,7 @@ impl PaneState {
         match self {
             PaneState::Running => "pane".into(),
             PaneState::Opened(how) => format!("new pane ({how})"),
+            PaneState::AtTab => "the pane opens in this tab once the user is at it".into(),
             PaneState::Deferred => "the pane opens with the user's next prompt".into(),
             PaneState::Manual => "no pane open; the user can run `lightbox pane` in another tab".into(),
         }
@@ -32,6 +35,8 @@ pub enum Trigger {
     Media,
     /// The user just submitted a prompt, so the agent's tab is focused.
     Prompt,
+    /// A turn ended, in an agent that has no hook for prompts.
+    TurnEnd,
     /// The user ran `lightbox open`.
     User,
 }
@@ -76,6 +81,11 @@ impl Terminal {
     pub fn targets_agent_pane(self) -> bool {
         !matches!(self, Terminal::Zellij | Terminal::Windows)
     }
+
+    /// Whether the agent's tab can be found and waited for.
+    pub fn finds_agent_tab(self) -> bool {
+        self == Terminal::Windows && crate::wt::can_find_tabs()
+    }
 }
 
 /// `LIGHTBOX_AUTOSPLIT=always`: split when media arrives, even if that means the focused tab.
@@ -92,9 +102,24 @@ pub fn ensure_pane(project: &Path, trigger: Trigger) -> PaneState {
         return PaneState::Manual;
     }
     let Some(term) = Terminal::detect() else { return PaneState::Manual };
+    let session = agent_session();
+    if term.finds_agent_tab() {
+        if matches!(trigger, Trigger::Prompt | Trigger::TurnEnd) && !unseen_media(project) {
+            return PaneState::Manual;
+        }
+        let user_is_here = matches!(trigger, Trigger::Prompt | Trigger::User);
+        match &session {
+            Some(session) => {
+                let waiting = crate::wt::split_in_background(project, session, user_is_here);
+                return waiting.map_or(PaneState::Manual, |()| PaneState::AtTab);
+            }
+            None if !user_is_here => return PaneState::Deferred,
+            None => {}
+        }
+    }
     match (trigger, term.targets_agent_pane()) {
-        (Trigger::Prompt, true) => return PaneState::Manual,
-        (Trigger::Prompt, false) if !wants_pane_on_prompt(project) => return PaneState::Manual,
+        (Trigger::Prompt | Trigger::TurnEnd, true) => return PaneState::Manual,
+        (Trigger::Prompt | Trigger::TurnEnd, false) if !wants_pane_on_prompt(project) => return PaneState::Manual,
         // In a project that has used lightbox, wait for the prompt rather than split whichever tab is focused.
         (Trigger::Media, false) if used_before(project) && !split_always() => return PaneState::Deferred,
         _ => {}
@@ -102,7 +127,7 @@ pub fn ensure_pane(project: &Path, trigger: Trigger) -> PaneState {
     if recently_attempted(project) {
         return PaneState::Manual;
     }
-    split(term, project).map_or(PaneState::Manual, |()| PaneState::Opened(term.name()))
+    split(term, project, session.as_ref()).map_or(PaneState::Manual, |()| PaneState::Opened(term.name()))
 }
 
 fn used_before(project: &Path) -> bool {
@@ -111,11 +136,16 @@ fn used_before(project: &Path) -> bool {
 
 /// Used here before, and not closed by the user after the newest media.
 fn wants_pane_on_prompt(project: &Path) -> bool {
+    used_before(project) && unseen_media(project)
+}
+
+/// Whether media has arrived since the user last closed the pane.
+fn unseen_media(project: &Path) -> bool {
     let closed_at: u64 = std::fs::read_to_string(Scope::Project(project.to_path_buf()).file("closed"))
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
-    used_before(project) && queue::newest_batch(project).is_some_and(|b| b > closed_at)
+    queue::newest_batch(project).is_some_and(|b| b > closed_at)
 }
 
 /// Debounces auto-split so back-to-back producers don't open several panes before the first heartbeat.
@@ -131,12 +161,27 @@ fn recently_attempted(project: &Path) -> bool {
     recent
 }
 
-fn split(term: Terminal, project: &Path) -> Option<()> {
-    let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+fn pane_command(project: &Path, session: Option<&Session>) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "lightbox".into()).to_string_lossy().into_owned();
     let mut pane = vec![exe, "pane".into(), "--project".into(), project.to_string_lossy().into_owned()];
-    if let Some(sid) = terminal_session() {
-        pane.extend(["--watch".into(), sid.to_string()]);
+    if let Some(session) = session {
+        pane.extend(["--watch".into(), session.leader.to_string()]);
     }
+    pane
+}
+
+/// Splits whichever Windows Terminal tab is in front.
+pub fn split_front_tab(project: &Path, session: &Session) -> bool {
+    run_quiet(&wt_args(project, session))
+}
+
+/// `wt.exe` arguments for a pane beside the active one, for an agent in `session`.
+pub fn wt_args(project: &Path, session: &Session) -> Vec<String> {
+    wt_split(&pane_command(project, Some(session)), project)
+}
+
+fn split(term: Terminal, project: &Path, session: Option<&Session>) -> Option<()> {
+    let pane = pane_command(project, session);
     let env = |k: &str| std::env::var(k).unwrap_or_default();
     // Multiplexers and terminals keep a pane whose command exits non-zero ("press Enter to restart"),
     // so the pane always runs behind a wrapper that reports success.
@@ -171,7 +216,7 @@ fn split(term: Terminal, project: &Path) -> Option<()> {
             let next_to = format!("--next-to=id:{}", env("KITTY_WINDOW_ID"));
             wrapped(&strings(&["kitten", "@", "launch", "--location=vsplit", "--keep-focus", &next_to]))
         }
-        Terminal::Windows => wt_args(&pane, project),
+        Terminal::Windows => wt_split(&pane, project),
         Terminal::ITerm2 => vec!["osascript".into(), "-e".into(), iterm_script(&pane)],
     };
     run_quiet(&args).then_some(())
@@ -181,7 +226,7 @@ fn strings(s: &[&str]) -> Vec<String> {
     s.iter().map(|s| s.to_string()).collect()
 }
 
-fn wt_args(pane: &[String], project: &Path) -> Vec<String> {
+fn wt_split(pane: &[String], project: &Path) -> Vec<String> {
     let mut args = strings(&["wt.exe", "-w", "0", "sp", "-V", "-s", "0.45"]);
     if is_wsl() {
         // wsl.exe hands everything after `--` to the login shell, so `|| true` keeps the exit code 0.
@@ -222,18 +267,46 @@ end tell"#
     )
 }
 
-/// The session leader of the controlling terminal: the shell in the agent's tab or pane.
+/// The agent's terminal, and its session leader: the shell in its tab or pane.
+pub struct Session {
+    pub tty: PathBuf,
+    pub leader: u32,
+}
+
+/// Tells detached helpers the agent's session, which they can't find once their parent is gone.
+const SESSION_VAR: &str = "LIGHTBOX_SESSION";
+
+pub fn pass_session(cmd: &mut Command) {
+    if let Some(s) = agent_session() {
+        cmd.env(SESSION_VAR, format!("{} {}", s.leader, s.tty.display()));
+    }
+}
+
+/// Claude Code runs hooks and commands without a terminal, so this looks for the nearest ancestor that has one.
 #[cfg(unix)]
-fn terminal_session() -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    let tty = std::fs::File::open("/dev/tty").ok()?;
-    // SAFETY: tcgetsid only reads the descriptor, which `tty` keeps open.
-    let sid = unsafe { libc::tcgetsid(tty.as_raw_fd()) };
-    u32::try_from(sid).ok().filter(|&s| s > 1)
+fn agent_session() -> Option<Session> {
+    if let Ok(told) = std::env::var(SESSION_VAR) {
+        let (leader, tty) = told.split_once(' ')?;
+        return Some(Session { tty: tty.into(), leader: leader.parse().ok()? });
+    }
+    let mut pid = std::process::id();
+    while pid > 1 {
+        let out = Command::new("ps").args(["-o", "ppid=,tty=", "-p", &pid.to_string()]).output().ok()?;
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (parent, tty) = out.trim().split_once(char::is_whitespace)?;
+        if !tty.trim().starts_with(['?', '-']) {
+            // SAFETY: getsid only looks the process up.
+            let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+            let leader = u32::try_from(sid).ok().filter(|&s| s > 1)?;
+            return Some(Session { tty: Path::new("/dev").join(tty.trim()), leader });
+        }
+        pid = parent.parse().ok()?;
+    }
+    None
 }
 
 #[cfg(not(unix))]
-fn terminal_session() -> Option<u32> {
+fn agent_session() -> Option<Session> {
     None
 }
 

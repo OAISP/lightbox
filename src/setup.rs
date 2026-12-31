@@ -283,7 +283,8 @@ fn claude_settings(text: &str, exe: &str, install: bool) -> Result<Option<String
         let existing =
             groups.iter_mut().flat_map(|g| g["hooks"].as_array_mut().into_iter().flatten()).find(|h| is_ours(h));
         match (existing, install) {
-            (Some(h), true) => *h = wanted,
+            // Only the command: people add their own `timeout`.
+            (Some(h), true) => h["command"] = wanted["command"].clone(),
             (None, true) => groups.push(json!({ "hooks": [wanted] })),
             (_, false) => {
                 for g in groups.iter_mut() {
@@ -307,6 +308,23 @@ fn claude_settings(text: &str, exe: &str, install: bool) -> Result<Option<String
 /// Sets Codex's top-level `notify`. Codex runs only one notify command, so another program's is left alone.
 fn codex_config(text: &str, exe: &str, install: bool) -> Result<Option<String>, String> {
     let want = format!("notify = [{exe:?}, \"hook\", \"codex\"]");
+    let (bom, text) = text.strip_prefix('\u{feff}').map_or(("", text), |t| ("\u{feff}", t));
+    let parse = |text: &str| toml::from_str::<toml::Table>(text).map_err(|e| format!("config.toml: {}", e.message()));
+    let before = parse(text)?;
+    let ours = |v: &toml::Value| {
+        let args: Vec<&str> = v.as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
+        args.first().is_some_and(|exe| exe.contains("lightbox")) && args[1..] == ["hook", "codex"]
+    };
+    match before.get("notify") {
+        Some(v) if !ours(v) && install => {
+            return Err(format!(
+                "config.toml: notify already runs another program; Codex allows one. To use lightbox: {want}"
+            ));
+        }
+        Some(v) if !ours(v) => return Ok(None),
+        None if !install => return Ok(None),
+        _ => {}
+    }
     let lines: Vec<&str> = text.lines().collect();
     let top_end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
     let start = lines[..top_end].iter().position(|l| l.split('=').next().is_some_and(|k| k.trim() == "notify"));
@@ -329,22 +347,22 @@ fn codex_config(text: &str, exe: &str, install: bool) -> Result<Option<String>, 
         }
         out
     };
-    match (found, install) {
-        (Some((s, e)), _) if !lines[s..=e].join(" ").contains("lightbox") => {
-            if install {
-                Err(format!(
-                    "config.toml: notify already runs another program; Codex allows one. To use lightbox: {want}"
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-        (Some((s, e)), true) if lines[s..=e].join("\n").trim() == want => Ok(None),
-        (Some((s, e)), true) => Ok(Some(rebuild([&lines[..s], &[want.as_str()], &lines[e + 1..]].concat()))),
-        (Some((s, e)), false) => Ok(Some(rebuild([&lines[..s], &lines[e + 1..]].concat()))),
-        (None, true) => Ok(Some(rebuild([&[want.as_str()], &lines[..]].concat()))),
-        (None, false) => Ok(None),
+    let new = match (found, install) {
+        (Some((s, e)), true) if lines[s..=e].join("\n").trim() == want => return Ok(None),
+        (Some((s, e)), true) => rebuild([&lines[..s], &[want.as_str()], &lines[e + 1..]].concat()),
+        (Some((s, e)), false) => rebuild([&lines[..s], &lines[e + 1..]].concat()),
+        (None, _) => rebuild([&[want.as_str()], &lines[..]].concat()),
+    };
+    // The lines were found by eye, so to speak: change nothing but `notify`, or nothing at all.
+    let mut wanted = before;
+    wanted.remove("notify");
+    if install {
+        wanted.extend(parse(&want)?);
     }
+    if parse(&new).as_ref() != Ok(&wanted) {
+        return Err(format!("config.toml: can't be edited safely; by hand, set or remove {want}"));
+    }
+    Ok(Some(format!("{bom}{new}")))
 }
 
 /// Puts the agent guide between markers (adopting an unmarked copy from earlier versions), or removes it.
@@ -425,6 +443,16 @@ mod tests {
         assert!(codex_config(&fresh, EXE, true).unwrap().is_none());
         assert_eq!(codex_config(&fresh, EXE, false).unwrap().unwrap(), "model = \"o5\"\n\n[tui]\nx = 1\n");
         let other = "notify = [\n  \"notify-send\",\n]\n";
+        for text in [
+            "notify = [\"/bin/notify-and-lightbox.sh\"]\n",
+            "\"notify\" = [\"notify-send\"]\n",
+            "p = \"\"\"\n[x\n\"\"\"\nnotify = [\"notify-send\"]\n",
+        ] {
+            assert!(codex_config(text, EXE, true).is_err());
+            assert_eq!(codex_config(text, EXE, false), Ok(None));
+        }
+        let bom = codex_config("\u{feff}model = \"o5\"\n", EXE, true).unwrap().unwrap();
+        assert!(bom.starts_with("\u{feff}notify = "));
         assert!(codex_config(other, EXE, true).is_err());
         assert!(codex_config(other, EXE, false).unwrap().is_none());
     }

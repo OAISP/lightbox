@@ -268,7 +268,7 @@ impl Drop for Ffmpeg {
 
 const STREAM_RATE: u32 = 24_000;
 /// How far writing may run ahead of playback, which bounds how late a stop takes effect.
-const AHEAD: f64 = 0.2;
+const AHEAD: f64 = 0.4;
 
 /// One output kept open across clips, playing silence whenever nothing is ready, so an output
 /// device (such as Bluetooth earbuds) woken when it opens stays awake until the end.
@@ -405,21 +405,23 @@ impl Player {
         let was_playing = self.playing();
         self.pause();
         self.offset = t.clamp(0.0, self.duration());
-        if was_playing {
+        // At the end, `play` would start over.
+        if was_playing && self.offset < self.duration() - 0.05 {
             self.play();
         }
     }
 
     /// Returns true when the playhead moved or playback ended.
     pub fn tick(&mut self) -> bool {
-        let was_playing = self.playing();
-        if was_playing && self.position() >= self.duration() {
-            self.pause();
-        } else if let Some(e) = self.out.as_mut().and_then(backend::Output::failure) {
+        let (Some(started), Some(out)) = (self.started, &mut self.out) else { return false };
+        let over = self.offset + started.elapsed().as_secs_f64() - self.clip.duration;
+        if let Some(e) = out.failure(over) {
             self.pause();
             self.error = Some(e);
+        } else if over >= 0.0 && out.finished() {
+            self.pause();
         }
-        was_playing
+        true
     }
 }
 
@@ -436,6 +438,7 @@ mod backend {
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
@@ -447,7 +450,9 @@ mod backend {
         let layout = if channels == 1 { "mono" } else { "stereo" };
         let candidates: [(&str, Vec<&str>); 4] = [
             ("pw-play", vec!["--rate", &r, "--channels", &c, "--format", "f32", "-"]),
-            ("paplay", vec!["--raw", "--format=float32le", "--rate", &r, "--channels", &c]),
+            // WSLg's sound server now and then drops whatever is buffered when it wakes: 2 s by default,
+            // which is all of a short clip.
+            ("paplay", vec!["--raw", "--format=float32le", "--rate", &r, "--channels", &c, "--latency-msec=200"]),
             ("aplay", vec!["-q", "-t", "raw", "-f", "FLOAT_LE", "-r", &r, "-c", &c, "-"]),
             (
                 "ffplay",
@@ -467,6 +472,8 @@ mod backend {
     /// A player that takes no audio for this long has stalled, usually on a sound server that
     /// stopped responding; without a limit, speech would wait on it forever.
     const STALL: Duration = Duration::from_secs(3);
+    /// How long the last of a clip may take to play out.
+    const OVERRUN: f64 = 2.0;
     const SERVER_HINT: &str = "is the sound server running? (check `pactl info`)";
 
     fn bytes(samples: &[f32]) -> Vec<u8> {
@@ -476,20 +483,41 @@ mod backend {
     pub struct Output {
         child: Child,
         player: &'static str,
+        /// Since when the player has been taking the current stretch of audio.
+        writing: Arc<Mutex<Option<Instant>>>,
     }
 
     impl Output {
         pub fn start(clip: &Clip, at: f64) -> Result<Self> {
             let (child, mut stdin, player) = spawn(clip.rate, clip.channels)?;
             let clip = clip.clone();
-            std::thread::spawn(move || clip.feed(at, |samples| stdin.write_all(&bytes(&samples)).is_ok()));
-            Ok(Self { child, player })
+            let writing = Arc::new(Mutex::new(None));
+            let shared = Arc::clone(&writing);
+            std::thread::spawn(move || {
+                clip.feed(at, |samples| {
+                    *shared.lock().unwrap() = Some(Instant::now());
+                    let taken = stdin.write_all(&bytes(&samples)).is_ok();
+                    *shared.lock().unwrap() = None;
+                    taken
+                })
+            });
+            Ok(Self { child, player, writing })
         }
 
-        /// Why the player gave up, if it did.
-        pub fn failure(&mut self) -> Option<String> {
-            let status = self.child.try_wait().ok()??;
-            (!status.success()).then(|| format!("{} exited: {SERVER_HINT}", self.player))
+        /// Why the player gave up, if it did, `over` seconds after the clip should have ended.
+        pub fn failure(&mut self, over: f64) -> Option<String> {
+            match self.child.try_wait().ok()? {
+                Some(status) => (!status.success()).then(|| format!("{} exited: {SERVER_HINT}", self.player)),
+                None => {
+                    let stuck = self.writing.lock().unwrap().is_some_and(|since| since.elapsed() > STALL);
+                    (stuck || over > OVERRUN).then(|| format!("{} stopped taking audio: {SERVER_HINT}", self.player))
+                }
+            }
+        }
+
+        /// The player exits once it has played everything.
+        pub fn finished(&mut self) -> bool {
+            !matches!(self.child.try_wait(), Ok(None))
         }
     }
 
@@ -591,8 +619,12 @@ mod backend {
             Ok(out)
         }
 
-        pub fn failure(&mut self) -> Option<String> {
+        pub fn failure(&mut self, _over: f64) -> Option<String> {
             None
+        }
+
+        pub fn finished(&mut self) -> bool {
+            self.player.empty()
         }
     }
 

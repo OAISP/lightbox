@@ -7,10 +7,11 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crossterm::event::KeyCode;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
+use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, Rgb, RgbImage, Rgba, RgbaImage};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -41,10 +42,16 @@ pub fn view(path: PathBuf, picker: &Picker, area: Size) -> Result<Box<dyn ItemVi
 }
 
 fn open(path: &Path) -> Result<DynamicImage> {
-    image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()
-        .with_context(|| format!("decode {}", path.display()))
+    let decode = || -> Result<DynamicImage> {
+        let mut decoder = image::ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
+        // As `ImageReader::decode` does: a huge image is an error rather than all of the memory.
+        image::Limits::default().reserve(decoder.total_bytes())?;
+        let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let mut img = DynamicImage::from_decoder(decoder)?;
+        img.apply_orientation(turned);
+        Ok(img)
+    };
+    decode().with_context(|| format!("decode {}", path.display()))
 }
 
 fn describe(path: &Path, (w, h): (u32, u32), extra: &str) -> String {
@@ -123,7 +130,7 @@ fn count_frames(path: &Path) -> Result<usize> {
     let mut gif = options.read_info(BufReader::new(File::open(path)?))?;
     let mut n = 0;
     // A file cut short still has the frames before the cut.
-    while n < MAX_GIF_FRAMES && matches!(gif.next_frame_info(), Ok(Some(_))) {
+    while n <= MAX_GIF_FRAMES && matches!(gif.next_frame_info(), Ok(Some(_))) {
         n += 1;
     }
     Ok(n)
@@ -170,7 +177,9 @@ fn encode_gif(path: &Path, picker: &Picker, area: Size, total: usize, tx: &Sende
 
 impl GifView {
     fn new(path: PathBuf, total: usize, picker: &Picker) -> Result<Self> {
-        let info = describe(&path, gif_decoder(&path)?.dimensions(), &format!(" · {total} frames"));
+        let first = if total > MAX_GIF_FRAMES { "first " } else { "" };
+        let total = total.min(MAX_GIF_FRAMES);
+        let info = describe(&path, gif_decoder(&path)?.dimensions(), &format!(" · {first}{total} frames"));
         Ok(Self {
             path,
             picker: picker.clone(),
@@ -233,7 +242,7 @@ impl ItemView for GifView {
 
     fn key(&mut self, key: KeyCode) -> bool {
         match key {
-            KeyCode::Char(' ') => self.playing = !self.playing,
+            KeyCode::Char(' ') => (self.playing, self.next_at) = (!self.playing, Instant::now()),
             KeyCode::Right | KeyCode::Char('l') => self.step(1),
             KeyCode::Left | KeyCode::Char('h') => self.step(self.frames.len().saturating_sub(1)),
             _ => return false,
@@ -246,18 +255,25 @@ impl ItemView for GifView {
             self.next_at = Instant::now() + self.frames.first().map_or(Duration::ZERO, |f| f.1);
             return true;
         }
-        if !self.playing || Instant::now() < self.next_at {
+        let now = Instant::now();
+        if !self.playing || now < self.next_at {
             return false;
         }
-        // At the last frame so far, wait for the next one rather than start over.
-        let next = match self.cur + 1 {
-            n if n < self.frames.len() => n,
-            _ if self.incoming.is_none() && !self.frames.is_empty() => 0,
-            _ => return false,
-        };
-        self.cur = next;
-        self.next_at = Instant::now() + self.frames[next].1;
-        true
+        if now - self.next_at > Duration::from_secs(1) {
+            self.next_at = now;
+        }
+        let before = self.cur;
+        // Frames already over are skipped: ticks come too seldom to show each on time.
+        while self.next_at <= now {
+            // At the last frame so far, wait for the next one rather than start over.
+            self.cur = match self.cur + 1 {
+                n if n < self.frames.len() => n,
+                _ if self.incoming.is_none() && !self.frames.is_empty() => 0,
+                _ => break,
+            };
+            self.next_at += self.frames[self.cur].1;
+        }
+        self.cur != before
     }
 
     fn info(&self) -> String {
@@ -380,9 +396,11 @@ fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
     let (a, b) = (a.to_rgba8(), b.to_rgba8());
     let mut out = RgbImage::new(a.width(), a.height());
     let (mut changed, mut min, mut max) = (0u64, (u32::MAX, u32::MAX), (0, 0));
+    let mut faint = false;
     for (x, y, pa) in a.enumerate_pixels() {
         let pb = b.get_pixel(x, y);
         let delta = (0..4).map(|i| pa[i].abs_diff(pb[i])).max().unwrap_or(0);
+        faint |= delta > 0;
         let px = if delta > 16 {
             changed += 1;
             min = (min.0.min(x), min.1.min(y));
@@ -396,7 +414,7 @@ fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
     }
     let pct = changed as f64 * 100.0 / (a.width() as f64 * a.height() as f64).max(1.0);
     let stats = if changed == 0 {
-        "identical".into()
+        if faint { "only faint differences".into() } else { "identical".into() }
     } else {
         format!("Δ {pct:.2}% px in {}×{} at {},{}", max.0 - min.0 + 1, max.1 - min.1 + 1, min.0, min.1)
     };
@@ -523,7 +541,7 @@ pub struct GalleryView {
 }
 
 impl GalleryView {
-    pub fn open(paths: &[PathBuf], picker: &Picker, area: Size) -> Self {
+    pub fn open(paths: &[PathBuf], picker: &Picker, area: Size) -> Result<Self> {
         let (cols, tile) = tiles(area, paths.len());
         let inside = Size::new(tile.width.saturating_sub(2), tile.height - 2);
         let thumbs: Vec<_> = parallel(paths.len(), |i| {
@@ -531,8 +549,11 @@ impl GalleryView {
             Some((paths[i].clone(), encoded(picker, img, inside)))
         });
         let thumbs: Vec<_> = thumbs.into_iter().flatten().collect();
+        if thumbs.is_empty() {
+            bail!("none of the {} images could be read", paths.len());
+        }
         let missing = paths.len() - thumbs.len();
-        Self { thumbs, sel: 0, cols, scroll: 0, area, focused: None, picker: picker.clone(), missing }
+        Ok(Self { thumbs, sel: 0, cols, scroll: 0, area, focused: None, picker: picker.clone(), missing })
     }
 }
 
@@ -562,14 +583,13 @@ impl ItemView for GalleryView {
             let tile =
                 Rect::new(area.x + c as u16 * tile_w, area.y + r as u16 * tile_h, tile_w, tile_h).intersection(area);
             let selected = i == self.sel;
-            let block =
-                Block::new()
-                    .borders(Borders::ALL)
-                    .border_style(Style::new().fg(if selected { ACCENT } else { Color::DarkGray }))
-                    .title_bottom(
-                        Line::from(super::truncate(&crate::item::file_name(path), tile_w as usize - 2))
-                            .fg(if selected { Color::White } else { DIM }),
-                    );
+            let block = Block::new()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(if selected { ACCENT } else { Color::DarkGray }))
+                .title_bottom(
+                    Line::from(super::truncate(&crate::item::file_name(path), (tile_w as usize).saturating_sub(2)))
+                        .fg(if selected { Color::White } else { DIM }),
+                );
             let inner = block.inner(tile);
             f.render_widget(block, tile);
             draw_image(f, inner, proto);
@@ -637,6 +657,14 @@ impl ItemView for GalleryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faint_differences_are_not_identical() {
+        let grey = |v| DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([v; 3])));
+        let stats = |b| pixel_diff(&grey(240), &grey(b)).1;
+        assert_eq!((stats(240).as_str(), stats(228).as_str()), ("identical", "only faint differences"));
+        assert!(stats(200).starts_with("Δ 100.00%"));
+    }
 
     #[test]
     fn animations_keep_every_frame_in_order() {

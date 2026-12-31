@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::config::{self, Config};
-use crate::item::{Item, kind_for_path, prose, resolve};
+use crate::item::{Item, kind_for_path, mask_code, resolve};
 use crate::queue::{self, now_millis, state_dir};
 use crate::{launch, speak};
 
@@ -69,7 +69,7 @@ pub fn valid_name(name: &str) -> bool {
 
 /// The tags named in `names`, in reply order, outside code. Unclosed and empty tags don't count.
 pub fn find(reply: &str, names: &[&str]) -> Vec<Call> {
-    let prose = prose(reply);
+    let (prose, _) = mask_code(reply);
     let mut calls = Vec::new();
     let mut at = 0;
     while let Some(open) = OPEN.captures_at(&prose, at) {
@@ -80,7 +80,8 @@ pub fn find(reply: &str, names: &[&str]) -> Vec<Call> {
         }
         let close = format!("</{name}>");
         let Some(len) = prose[at..].find(&close) else { continue };
-        let text = prose[at..at + len].trim();
+        // From the reply itself, so code inside the tag reaches the program.
+        let text = reply[at..at + len].trim();
         if !text.is_empty() {
             let attrs = ATTR
                 .captures_iter(&open[2])
@@ -120,6 +121,7 @@ pub fn in_background(reply: &str, project: &Path) -> bool {
     let spawned = (|| -> Result<()> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("act").arg(project).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        launch::pass_session(&mut cmd);
         // Out of the hook's process group, so the host ending the hook doesn't end this too.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -142,31 +144,32 @@ pub fn act(reply: &str, project: &Path) {
     prune_output();
     let tag_names: Vec<&str> = config.tags.keys().map(String::as_str).collect();
     let mut calls = find(reply, &tag_names);
-    let mut skipped = Vec::new();
     std::thread::scope(|scope| {
         for (name, tag) in &config.tags {
             let (mine, rest): (Vec<Call>, Vec<Call>) = calls.into_iter().partition(|c| &c.name == name);
             calls = rest;
             let calls = mine;
             let max = tag.max_per_reply.unwrap_or(DEFAULT_MAX_PER_REPLY);
-            if calls.len() > max {
-                skipped.push((name, calls.len() - max, max));
+            if calls.is_empty() {
+                continue;
             }
-            for (i, call) in calls.into_iter().take(max).enumerate() {
-                scope.spawn(move || {
-                    let result = run(tag, &call, i, project).and_then(|paths| show(paths, &call, project));
-                    record(name, &result);
+            scope.spawn(move || {
+                let one = |i, call| run(tag, call, i, project).and_then(|paths| show(paths, call, project));
+                let mut result = std::thread::scope(|s| {
+                    let runs: Vec<_> =
+                        calls.iter().take(max).enumerate().map(|(i, call)| s.spawn(move || one(i, call))).collect();
+                    runs.into_iter().map(|r| r.join().expect("tag thread panicked")).collect::<Result<Vec<_>>>()
                 });
-            }
+                if result.is_ok() && calls.len() > max {
+                    result = Err(anyhow::anyhow!("skipped {} beyond max_per_reply = {max}", calls.len() - max));
+                }
+                record(name, &result.map(|_| ()));
+            });
         }
         if let Some(tts) = config.tts.as_ref().filter(|_| !speak::muted()) {
             record("speak", &speak::reply(tts, reply));
         }
     });
-    // After the runs, whose successes would clear it.
-    for (name, n, max) in skipped {
-        record(name, &Err(anyhow::anyhow!("skipped {n} beyond max_per_reply = {max}")));
-    }
 }
 
 /// Runs the tag's program with the text on stdin; returns the existing files it printed.
@@ -317,10 +320,11 @@ mod tests {
     #[test]
     fn finds_configured_tags_outside_code() {
         let reply = "Here. <imagine size=\"1024x768\" style='ink'>a cat\nreviewing code</imagine>\n\
-                     `<imagine>quoted</imagine>` <other>x</other> <imagine></imagine> <imagine>unclosed\n\
-                     ```\n<imagine>example</imagine>\n```";
+                     `<imagine>quoted</imagine>` <other>x</other> <imagine></imagine> <imagine>run `ls`</imagine>\n\
+                     <imagine>unclosed\n1. ```\n<imagine>example</imagine>\n```";
         let calls = find(reply, &["imagine"]);
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].text, "run `ls`");
         assert_eq!(calls[0].text, "a cat\nreviewing code");
         assert_eq!((calls[0].attr("size"), calls[0].attr("style")), (Some("1024x768"), Some("ink")));
     }
