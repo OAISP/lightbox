@@ -56,6 +56,7 @@ gallery: icons/*.png
 ````
 
 - **Kinds:** `image`, `audio`, `video`, `compare` and `gallery`. Without a prefix, the kind comes from the file extension.
+- **Videos** also work in `compare`, where both play in step, and in `gallery`.
 - **Paths** resolve against the agent's current directory, then the folders above it up to the project's.
 - **Skipped:** missing files, and anything inside other code blocks or inline code.
 
@@ -86,7 +87,8 @@ The pane splits the agent's own terminal pane, even after you switch tabs:
 | everywhere | `n`/`p` next/previous · `a`/`x`/`c` approve/reject/comment · `tab` list · `G` newest · `o` open externally · `y` copy path · `?` help · `q` quit |
 | image, GIF | `space` play/pause · `←` `→` frames |
 | compare | `1`–`4` side-by-side/swipe/blink/diff · `m` next mode · `←` `→` move the swipe |
-| gallery | arrows select · `enter` full size |
+| compare videos | `1`–`4` side-by-side/before/after/diff · `m` next mode · otherwise as video |
+| gallery | arrows select · `enter` full size, where videos play |
 | audio, video | `space` play/pause · `←` `→` seek · `[` `]` filmstrip (video) |
 
 **Feedback:** Claude Code and pi add your approvals, rejections and comments to the agent's next turn. Codex agents read them with `lightbox feedback`.

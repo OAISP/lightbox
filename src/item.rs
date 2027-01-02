@@ -88,7 +88,7 @@ pub fn kind_for_path(p: &Path) -> Option<Kind> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Some(Kind::Image),
-        "wav" | "mp3" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus" => Some(Kind::Audio),
+        "wav" | "mp3" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "opus" | "weba" => Some(Kind::Audio),
         "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => Some(Kind::Video),
         _ => None,
     }

@@ -49,9 +49,9 @@ enum Cmd {
     Audio(ShowArgs),
     /// Show video with filmstrip and playback (needs ffmpeg).
     Video(ShowArgs),
-    /// Compare two images: side-by-side, swipe and pixel diff.
+    /// Compare two images or videos: side-by-side, one at a time and pixel diff.
     Compare(ShowArgs),
-    /// Show many images as a grid; globs allowed.
+    /// Show many images or videos as a grid; globs allowed.
     Gallery(ShowArgs),
     /// Extract ```review blocks and ![](media) links from text (a file, or stdin), and say its <speak> blocks.
     Parse {
