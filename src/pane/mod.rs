@@ -30,7 +30,7 @@ use ratatui_image::protocol::StatefulProtocol;
 use ratatui_image::{FilterType, Resize, ResizeEncodeRender, StatefulImage};
 
 use crate::feedback::{self, Feedback, Verdict};
-use crate::item::{Item, Kind};
+use crate::item::{Item, Kind, kind_for_path};
 use crate::launch::open_external;
 use crate::queue;
 
@@ -79,15 +79,24 @@ fn load(item: &Item, picker: &Picker, area: Size) -> Result<Loaded> {
         Kind::Image => Loaded::View(visual::view(first.clone(), picker, area)?),
         Kind::Compare => {
             let second = item.paths.get(1).ok_or_else(|| anyhow!("nothing to compare with"))?;
-            Loaded::View(Box::new(visual::CompareView::open([first.clone(), second.clone()], picker, area)?))
+            if item.paths.iter().any(|p| kind_for_path(p) == Some(Kind::Video)) {
+                Loaded::Video(video::load_pair([first, second], item.at.unwrap_or(0.0), picker, area)?)
+            } else {
+                Loaded::View(Box::new(visual::CompareView::open([first.clone(), second.clone()], picker, area)?))
+            }
         }
         Kind::Gallery => Loaded::View(Box::new(visual::GalleryView::open(&item.paths, picker, area)?)),
-        Kind::Audio => {
-            let (clip, peaks) = audio::Clip::scan(first)?;
-            Loaded::Audio(clip, peaks)
-        }
-        Kind::Video => Loaded::Video(video::load(first, item.at.unwrap_or(0.0))?),
+        Kind::Audio => load_audio(first)?,
+        Kind::Video => match video::load(first, item.at.unwrap_or(0.0))? {
+            Some(v) => Loaded::Video(v),
+            None => load_audio(first)?,
+        },
     })
+}
+
+fn load_audio(path: &Path) -> Result<Loaded> {
+    let (clip, peaks) = audio::Clip::scan(path)?;
+    Ok(Loaded::Audio(clip, peaks))
 }
 
 fn build(item: &Item, loaded: Loaded, picker: &Picker) -> Box<dyn ItemView> {
@@ -95,7 +104,7 @@ fn build(item: &Item, loaded: Loaded, picker: &Picker) -> Box<dyn ItemView> {
     match loaded {
         Loaded::View(view) => view,
         Loaded::Audio(clip, peaks) => Box::new(audio::AudioView::new(first, clip, peaks, item.at)),
-        Loaded::Video(v) => Box::new(video::VideoView::new(first, v, item.at.unwrap_or(0.0), picker)),
+        Loaded::Video(v) => Box::new(video::VideoView::new(v, item.at.unwrap_or(0.0), picker)),
     }
 }
 

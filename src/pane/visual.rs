@@ -22,7 +22,9 @@ use ratatui_image::Image;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::{Protocol, StatefulProtocol};
 
+use super::video::{self, VideoView};
 use super::{ACCENT, DIM, ItemView, Keys, SCALE, WORKERS, centred, draw_image, encoded, fmt_bytes, parallel};
+use crate::item::{Kind, kind_for_path};
 
 const MAX_GIF_FRAMES: usize = 400;
 /// Most memory for an animation's encoded frames; one that needs more is shown smaller.
@@ -392,7 +394,7 @@ fn under_label(slot: Rect) -> Rect {
 }
 
 /// Highlights changed pixels in magenta over a dimmed grayscale of the "after" image.
-fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
+pub fn pixel_diff(a: &DynamicImage, b: &DynamicImage) -> (DynamicImage, String) {
     let (a, b) = (a.to_rgba8(), b.to_rgba8());
     let mut out = RgbImage::new(a.width(), a.height());
     let (mut changed, mut min, mut max) = (0u64, (u32::MAX, u32::MAX), (0, 0));
@@ -516,10 +518,28 @@ impl ItemView for CompareView {
 
 // ── gallery ─────────────────────────────────────────────────────────────────
 
-/// One image of a gallery at full size.
+/// One file of a gallery at full size.
 enum Focused {
-    Loading(Receiver<Box<StatefulProtocol>>),
-    Ready(Box<StatefulProtocol>),
+    Loading(Receiver<Full>),
+    Image(Box<StatefulProtocol>),
+    Video(Box<VideoView>),
+}
+
+enum Full {
+    Image(Box<StatefulProtocol>),
+    Video(video::Loaded),
+}
+
+fn is_video(path: &Path) -> bool {
+    kind_for_path(path) == Some(Kind::Video)
+}
+
+fn open_full(path: &Path, picker: &Picker, area: Size) -> Result<Full> {
+    Ok(if is_video(path) {
+        Full::Video(video::load(path, 0.0)?.context("no video stream")?)
+    } else {
+        Full::Image(Box::new(encoded(picker, open(path)?, area)))
+    })
 }
 
 /// Columns of tiles, and the size of one.
@@ -545,12 +565,14 @@ impl GalleryView {
         let (cols, tile) = tiles(area, paths.len());
         let inside = Size::new(tile.width.saturating_sub(2), tile.height - 2);
         let thumbs: Vec<_> = parallel(paths.len(), |i| {
-            let img = open(&paths[i]).ok()?.thumbnail(THUMB_PX, THUMB_PX);
+            let path = &paths[i];
+            let img = if is_video(path) { video::thumbnail(path, THUMB_PX) } else { open(path) };
+            let img = img.ok()?.thumbnail(THUMB_PX, THUMB_PX);
             Some((paths[i].clone(), encoded(picker, img, inside)))
         });
         let thumbs: Vec<_> = thumbs.into_iter().flatten().collect();
         if thumbs.is_empty() {
-            bail!("none of the {} images could be read", paths.len());
+            bail!("none of the {} files could be read", paths.len());
         }
         let missing = paths.len() - thumbs.len();
         Ok(Self { thumbs, sel: 0, cols, scroll: 0, area, focused: None, picker: picker.clone(), missing })
@@ -561,10 +583,11 @@ impl ItemView for GalleryView {
     fn render(&mut self, f: &mut Frame, area: Rect) {
         self.area = area.as_size();
         match &mut self.focused {
-            Some(Focused::Ready(proto)) => {
+            Some(Focused::Image(proto)) => {
                 draw_image(f, area, proto);
                 return;
             }
+            Some(Focused::Video(video)) => return video.render(f, area),
             Some(Focused::Loading(_)) => {
                 f.render_widget(Paragraph::new("loading…").fg(DIM), area);
                 return;
@@ -583,12 +606,16 @@ impl ItemView for GalleryView {
             let tile =
                 Rect::new(area.x + c as u16 * tile_w, area.y + r as u16 * tile_h, tile_w, tile_h).intersection(area);
             let selected = i == self.sel;
+            let name = format!("{}{}", if is_video(path) { "▶ " } else { "" }, crate::item::file_name(path));
             let block = Block::new()
                 .borders(Borders::ALL)
                 .border_style(Style::new().fg(if selected { ACCENT } else { Color::DarkGray }))
                 .title_bottom(
-                    Line::from(super::truncate(&crate::item::file_name(path), (tile_w as usize).saturating_sub(2)))
-                        .fg(if selected { Color::White } else { DIM }),
+                    Line::from(super::truncate(&name, (tile_w as usize).saturating_sub(2))).fg(if selected {
+                        Color::White
+                    } else {
+                        DIM
+                    }),
                 );
             let inner = block.inner(tile);
             f.render_widget(block, tile);
@@ -601,12 +628,13 @@ impl ItemView for GalleryView {
         if n == 0 {
             return false;
         }
-        if self.focused.is_some() {
-            return match key {
-                KeyCode::Enter | KeyCode::Esc => {
+        if let Some(focused) = &mut self.focused {
+            return match (key, focused) {
+                (KeyCode::Enter | KeyCode::Esc, _) => {
                     self.focused = None;
                     true
                 }
+                (key, Focused::Video(video)) => video.key(key),
                 _ => false,
             };
         }
@@ -618,7 +646,7 @@ impl ItemView for GalleryView {
             KeyCode::Enter => {
                 let (tx, rx) = channel();
                 let (path, picker, area) = (self.thumbs[self.sel].0.clone(), self.picker.clone(), self.area);
-                std::thread::spawn(move || open(&path).map(|img| tx.send(Box::new(encoded(&picker, img, area)))));
+                std::thread::spawn(move || open_full(&path, &picker, area).map(|full| tx.send(full)));
                 self.focused = Some(Focused::Loading(rx));
             }
             _ => return false,
@@ -627,9 +655,14 @@ impl ItemView for GalleryView {
     }
 
     fn tick(&mut self) -> bool {
-        let Some(Focused::Loading(rx)) = &self.focused else { return false };
+        let rx = match &mut self.focused {
+            Some(Focused::Loading(rx)) => rx,
+            Some(Focused::Video(video)) => return video.tick(),
+            _ => return false,
+        };
         self.focused = match rx.try_recv() {
-            Ok(proto) => Some(Focused::Ready(proto)),
+            Ok(Full::Image(proto)) => Some(Focused::Image(proto)),
+            Ok(Full::Video(loaded)) => Some(Focused::Video(Box::new(VideoView::new(loaded, 0.0, &self.picker)))),
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => None,
         };
@@ -638,14 +671,26 @@ impl ItemView for GalleryView {
 
     fn info(&self) -> String {
         let missing = if self.missing > 0 { format!(" · {} unreadable", self.missing) } else { String::new() };
-        format!("{}/{}{missing}", self.sel + 1, self.thumbs.len())
+        let video = match &self.focused {
+            Some(Focused::Video(video)) => format!(" · {}", video.info()),
+            _ => String::new(),
+        };
+        format!("{}/{}{missing}{video}", self.sel + 1, self.thumbs.len())
     }
 
     fn keys(&self) -> Keys {
-        if self.focused.is_some() {
-            vec![("enter/esc", "back to grid")]
-        } else {
-            vec![("←↑↓→", "select"), ("enter", "full size")]
+        let mut keys = match &self.focused {
+            None => return vec![("←↑↓→", "select"), ("enter", "full size")],
+            Some(Focused::Video(video)) => video.keys(),
+            Some(_) => vec![],
+        };
+        keys.push(("enter/esc", "back to grid"));
+        keys
+    }
+
+    fn leave(&mut self) {
+        if let Some(Focused::Video(video)) = &mut self.focused {
+            video.leave();
         }
     }
 
